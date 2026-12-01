@@ -1,0 +1,15 @@
+[Unit]
+Description=Pornhub Downloader Telegram Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/Pornhub-dl-bot
+ExecStart=/opt/Pornhub-dl-bot/.venv/bin/python -u /opt/Pornhub-dl-bot/bot.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
