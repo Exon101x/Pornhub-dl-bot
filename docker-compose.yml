@@ -1,0 +1,9 @@
+services:
+  pornhub-bot:
+    build: .
+    container_name: pornhub-dl-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data

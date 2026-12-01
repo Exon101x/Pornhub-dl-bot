@@ -1,0 +1,2337 @@
+"""Instant-run Pornhub Telegram Bot (Multi-User Pro Edition) for VPS / Docker / Termux / Kaggle / Colab.
+
+Architecture modeled after Exon101x/hqporner-dl-bot, powered by EchterAlsFake/unofficial-api-for-pornhub.
+
+Features:
+- Telethon (MTProto) + cryptg with 512 KB parallel uploader for native 2 GB uploads
+- Pluggable storage backend: Atomic JSON, SQLite WAL, or MongoDB Atlas
+- Per-user rate limiting: command cooldown, download cooldown, per-user concurrency cap, & daily quota
+- Admin suite (ADMIN_USER_IDS): bypass limits, /admin, /ban, /unban, /vip, /users, /broadcast, /cancelall, /backup, /exportcsv
+- Modern Telegram HTML <blockquote> cards, in-place menu navigation, & paginated numbered search results
+- Animated live download & upload progress cards (▰▱ bar, spinner, size, speed, ETA, cancel)
+- Rich /settings (Default Quality, Auto-Download, Video/Document mode, Thumbnails, Spoiler, Remux, Page Size)
+- Tools: /video, /audio (MP3), /clip, /rename, /setprefix, /setsuffix, /setthumb, /favorites, /history, inline @bot search
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+import csv
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+from html import escape
+import inspect
+import io
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable
+
+import aiohttp
+from dotenv import load_dotenv
+from PIL import Image
+from pornhub_api import Client as PHClient, DownloadConfigHLS
+from telethon import Button, TelegramClient, events, functions as tl_functions, types as tl_types
+from telethon.errors import FloodWaitError, MessageNotModifiedError, UserNotParticipantError
+from telethon.helpers import generate_random_long
+from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
+from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeVideo, InputFile, InputFileBig
+
+try:
+    from base_api import (
+        BotDetection,
+        DownloadCancelled,
+        DownloadFailed,
+        NetworkError,
+        NotFound,
+        ProxyError,
+        RegionBlocked,
+        VideoUnavailable,
+    )
+except ImportError:
+    from base_api.modules.errors import DownloadCancelled, DownloadFailed  # type: ignore
+    BotDetection = NetworkError = NotFound = ProxyError = RegionBlocked = VideoUnavailable = Exception  # type: ignore
+
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+load_dotenv()
+
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    stream=sys.stdout,
+)
+logger = logging.getLogger("pornhub-dl-bot")
+
+try:
+    from base_api import configure_app_logging  # type: ignore
+
+    configure_app_logging(level=logging.WARNING)
+except Exception:
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+def _parse_int_set(raw: str) -> set[int]:
+    out: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if part and part.lstrip("-").isdigit():
+            out.add(int(part))
+    return out
+
+
+def _parse_float(raw: str | None) -> float | None:
+    if not raw or not raw.strip():
+        return None
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return None
+
+
+@dataclass(slots=True)
+class Config:
+    bot_token: str
+    api_id: int
+    api_hash: str
+    admin_user_ids: set[int] = field(default_factory=set)
+    allowed_user_ids: set[int] = field(default_factory=set)
+    max_upload_mb: int = 2000
+    upload_workers: int = 8
+    download_workers: int = 8
+    max_concurrent_downloads: int = 3
+    max_user_concurrent_downloads: int = 1
+    command_cooldown_sec: int = 3
+    download_cooldown_sec: int = 30
+    daily_download_limit: int = 15
+    page_size: int = 5
+    download_dir: Path | None = None
+    bot_data_file: Path = field(default_factory=lambda: Path("bot_data.json"))
+    custom_thumbs_dir: Path = field(default_factory=lambda: Path("user_thumbs"))
+    database_url: str = ""
+    mongodb_uri: str = ""
+    mongodb_db: str = "pornhub_bot"
+    sqlite_db_file: Path = field(default_factory=lambda: Path("bot_data.db"))
+    max_queue_size: int = 50
+    global_upload_slots: int = 16
+    api_concurrency: int = 8
+    download_timeout_sec: int = 1800
+    upload_timeout_sec: int = 1800
+    meta_cache_ttl_sec: int = 900
+    proxy_url: str | None = None
+    max_bandwidth_mbps: float | None = None
+    ffmpeg_path: str | None = None
+    force_sub_channel: str = ""
+    log_channel_id: int | None = None
+    health_port: int = 0
+    max_fetch_results: int = 25
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        api_id_raw = os.getenv("TELEGRAM_API_ID", "").strip()
+        api_hash = os.getenv("TELEGRAM_API_HASH", "").strip()
+        missing = [
+            k for k, v in (
+                ("TELEGRAM_BOT_TOKEN", token),
+                ("TELEGRAM_API_ID", api_id_raw),
+                ("TELEGRAM_API_HASH", api_hash),
+            ) if not v
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Missing required environment variables: {', '.join(missing)}. "
+                "Edit .env and restart."
+            )
+
+        dl_dir_raw = os.getenv("DOWNLOAD_DIR", "").strip()
+        dl_dir = Path(dl_dir_raw).resolve() if dl_dir_raw else None
+        if dl_dir:
+            dl_dir.mkdir(parents=True, exist_ok=True)
+
+        thumbs_dir = Path(os.getenv("CUSTOM_THUMBS_DIR", "user_thumbs")).resolve()
+        thumbs_dir.mkdir(parents=True, exist_ok=True)
+
+        log_ch_raw = os.getenv("LOG_CHANNEL_ID", "").strip()
+        log_ch = int(log_ch_raw) if log_ch_raw and log_ch_raw.lstrip("-").isdigit() else None
+
+        return cls(
+            bot_token=token,
+            api_id=int(api_id_raw),
+            api_hash=api_hash,
+            admin_user_ids=_parse_int_set(os.getenv("ADMIN_USER_IDS", "")),
+            allowed_user_ids=_parse_int_set(os.getenv("ALLOWED_USER_IDS", "")),
+            max_upload_mb=max(50, int(os.getenv("MAX_UPLOAD_MB", "2000"))),
+            upload_workers=max(1, min(16, int(os.getenv("UPLOAD_WORKERS", "8")))),
+            download_workers=max(1, min(16, int(os.getenv("DOWNLOAD_WORKERS", "8")))),
+            max_concurrent_downloads=max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3"))),
+            max_user_concurrent_downloads=max(1, int(os.getenv("MAX_USER_CONCURRENT_DOWNLOADS", "1"))),
+            command_cooldown_sec=max(0, int(os.getenv("COMMAND_COOLDOWN_SEC", "3"))),
+            download_cooldown_sec=max(0, int(os.getenv("DOWNLOAD_COOLDOWN_SEC", "30"))),
+            daily_download_limit=max(0, int(os.getenv("DAILY_DOWNLOAD_LIMIT", "15"))),
+            page_size=max(3, min(10, int(os.getenv("PAGE_SIZE", "5")))),
+            download_dir=dl_dir,
+            bot_data_file=Path(os.getenv("BOT_DATA_FILE", "bot_data.json")),
+            custom_thumbs_dir=thumbs_dir,
+            database_url=os.getenv("DATABASE_URL", "").strip(),
+            mongodb_uri=os.getenv("MONGODB_URI", "").strip(),
+            mongodb_db=os.getenv("MONGODB_DB", "pornhub_bot").strip() or "pornhub_bot",
+            sqlite_db_file=Path(os.getenv("SQLITE_DB_FILE", "bot_data.db")),
+            max_queue_size=max(5, int(os.getenv("MAX_QUEUE_SIZE", "50"))),
+            global_upload_slots=max(2, int(os.getenv("GLOBAL_UPLOAD_SLOTS", "16"))),
+            api_concurrency=max(1, int(os.getenv("API_CONCURRENCY", "8"))),
+            download_timeout_sec=max(60, int(os.getenv("DOWNLOAD_TIMEOUT_SEC", "1800"))),
+            upload_timeout_sec=max(60, int(os.getenv("UPLOAD_TIMEOUT_SEC", "1800"))),
+            meta_cache_ttl_sec=max(60, int(os.getenv("META_CACHE_TTL_SEC", "900"))),
+            proxy_url=os.getenv("PROXY_URL", "").strip() or None,
+            max_bandwidth_mbps=_parse_float(os.getenv("MAX_BANDWIDTH_MBPS")),
+            ffmpeg_path=os.getenv("FFMPEG_PATH", "").strip() or None,
+            force_sub_channel=os.getenv("FORCE_SUB_CHANNEL", "").strip(),
+            log_channel_id=log_ch,
+            health_port=max(0, int(os.getenv("HEALTH_PORT", "0"))),
+            max_fetch_results=max(5, min(50, int(os.getenv("MAX_FETCH_RESULTS", "25")))),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Pluggable Storage Backend (Atomic JSON / SQLite WAL / MongoDB Atlas)
+# ---------------------------------------------------------------------------
+
+def _default_data() -> dict[str, Any]:
+    return {
+        "users": {},
+        "banned": [],
+        "vip": [],
+        "allowed": [],
+        "settings": {
+            "maintenance": False,
+            "paused": False,
+            "force_sub_channel": "",
+            "log_channel_id": None,
+        },
+        "stats": {
+            "total_downloads": 0,
+            "total_bytes": 0,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+        },
+    }
+
+
+def _default_user_record(user_id: int, username: str = "", full_name: str = "") -> dict[str, Any]:
+    return {
+        "user_id": user_id,
+        "username": username,
+        "full_name": full_name,
+        "joined_at": datetime.now(timezone.utc).isoformat(),
+        "downloads_total": 0,
+        "downloads_today": 0,
+        "quota_day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "default_quality": "ask",
+        "auto_download": False,
+        "send_as_document": False,
+        "use_spoiler": False,
+        "attach_thumbnail": True,
+        "remux_mp4": True,
+        "page_size": 5,
+        "prefix": "",
+        "suffix": "",
+        "favorites": [],
+        "history": [],
+        "recent_searches": [],
+    }
+
+
+class StorageBackend:
+    """Thread-safe persistence layer supporting Atomic JSON, SQLite WAL, and MongoDB Atlas."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self._lock = threading.RLock()
+        self.mode = self._detect_mode()
+        self._mongo_col = None
+        self._sqlite_conn: sqlite3.Connection | None = None
+        self.data: dict[str, Any] = _default_data()
+        self._init_backend()
+        self.load()
+
+    def _detect_mode(self) -> str:
+        db_url = self.cfg.database_url.lower()
+        if self.cfg.mongodb_uri or db_url.startswith("mongodb"):
+            return "mongodb"
+        if db_url.startswith("sqlite") or db_url == "sqlite":
+            return "sqlite"
+        return "json"
+
+    def _init_backend(self) -> None:
+        if self.mode == "mongodb":
+            try:
+                from pymongo import MongoClient
+
+                uri = self.cfg.mongodb_uri or self.cfg.database_url
+                client = MongoClient(uri, serverSelectionTimeoutMS=8000)
+                self._mongo_col = client[self.cfg.mongodb_db]["bot_state"]
+                logger.info("Storage backend: MongoDB (%s)", self.cfg.mongodb_db)
+            except Exception as exc:
+                logger.warning("MongoDB init failed (%s); falling back to JSON.", exc)
+                self.mode = "json"
+        elif self.mode == "sqlite":
+            db_path = self.cfg.sqlite_db_file
+            if self.cfg.database_url.startswith("sqlite:///"):
+                db_path = Path(self.cfg.database_url.replace("sqlite:///", "", 1))
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._sqlite_conn = sqlite3.connect(str(db_path), check_same_thread=False)
+            self._sqlite_conn.execute("PRAGMA journal_mode=WAL;")
+            self._sqlite_conn.execute(
+                "CREATE TABLE IF NOT EXISTS kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            self._sqlite_conn.commit()
+            logger.info("Storage backend: SQLite WAL (%s)", db_path)
+        else:
+            self.cfg.bot_data_file.parent.mkdir(parents=True, exist_ok=True)
+            logger.info("Storage backend: Atomic JSON (%s)", self.cfg.bot_data_file)
+
+    def load(self) -> None:
+        with self._lock:
+            loaded: dict[str, Any] | None = None
+            if self.mode == "mongodb" and self._mongo_col is not None:
+                doc = self._mongo_col.find_one({"_id": "state"})
+                if doc and "payload" in doc:
+                    loaded = doc["payload"]
+            elif self.mode == "sqlite" and self._sqlite_conn is not None:
+                row = self._sqlite_conn.execute(
+                    "SELECT value FROM kv_store WHERE key = 'state'"
+                ).fetchone()
+                if row:
+                    loaded = json.loads(row[0])
+            else:
+                if self.cfg.bot_data_file.exists():
+                    try:
+                        loaded = json.loads(self.cfg.bot_data_file.read_text(encoding="utf-8"))
+                    except Exception as exc:
+                        logger.warning("Corrupt JSON state (%s); starting fresh.", exc)
+
+            base = _default_data()
+            if isinstance(loaded, dict):
+                for key in base:
+                    if key in loaded:
+                        if isinstance(base[key], dict) and isinstance(loaded[key], dict):
+                            base[key].update(loaded[key])
+                        else:
+                            base[key] = loaded[key]
+            # Seed force_sub / log_channel from env if unset in persisted state
+            if not base["settings"].get("force_sub_channel") and self.cfg.force_sub_channel:
+                base["settings"]["force_sub_channel"] = self.cfg.force_sub_channel
+            if base["settings"].get("log_channel_id") is None and self.cfg.log_channel_id is not None:
+                base["settings"]["log_channel_id"] = self.cfg.log_channel_id
+            self.data = base
+
+    def save(self) -> None:
+        with self._lock:
+            payload = json.dumps(self.data, ensure_ascii=False, indent=2)
+            if self.mode == "mongodb" and self._mongo_col is not None:
+                self._mongo_col.replace_one({"_id": "state"}, {"_id": "state", "payload": self.data}, upsert=True)
+            elif self.mode == "sqlite" and self._sqlite_conn is not None:
+                self._sqlite_conn.execute(
+                    "INSERT OR REPLACE INTO kv_store (key, value) VALUES ('state', ?)",
+                    (payload,),
+                )
+                self._sqlite_conn.commit()
+            else:
+                tmp = self.cfg.bot_data_file.with_suffix(".tmp")
+                tmp.write_text(payload, encoding="utf-8")
+                os.replace(tmp, self.cfg.bot_data_file)
+
+    def get_user(self, user_id: int, username: str = "", full_name: str = "") -> dict[str, Any]:
+        with self._lock:
+            key = str(user_id)
+            rec = self.data["users"].get(key)
+            if rec is None:
+                rec = _default_user_record(user_id, username, full_name)
+                rec["page_size"] = self.cfg.page_size
+                self.data["users"][key] = rec
+                self.save()
+            else:
+                changed = False
+                if username and rec.get("username") != username:
+                    rec["username"] = username
+                    changed = True
+                if full_name and rec.get("full_name") != full_name:
+                    rec["full_name"] = full_name
+                    changed = True
+                today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                if rec.get("quota_day") != today:
+                    rec["quota_day"] = today
+                    rec["downloads_today"] = 0
+                    changed = True
+                if changed:
+                    self.save()
+            return rec
+
+    def is_admin(self, user_id: int) -> bool:
+        return user_id in self.cfg.admin_user_ids
+
+    def is_vip(self, user_id: int) -> bool:
+        return user_id in self.data["vip"] or self.is_admin(user_id)
+
+    def is_banned(self, user_id: int) -> bool:
+        return user_id in self.data["banned"] and not self.is_admin(user_id)
+
+    def is_allowed(self, user_id: int) -> bool:
+        if self.is_admin(user_id):
+            return True
+        if self.is_banned(user_id):
+            return False
+        combined = self.cfg.allowed_user_ids | set(self.data["allowed"])
+        if not combined:
+            return True
+        return user_id in combined
+
+    def record_download(self, user_id: int, title: str, url: str, quality: str, size_bytes: int) -> None:
+        with self._lock:
+            rec = self.get_user(user_id)
+            rec["downloads_total"] = int(rec.get("downloads_total", 0)) + 1
+            rec["downloads_today"] = int(rec.get("downloads_today", 0)) + 1
+            history = list(rec.get("history", []))
+            history.insert(0, {
+                "title": title[:80],
+                "url": url,
+                "quality": quality,
+                "at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
+            })
+            rec["history"] = history[:20]
+            self.data["stats"]["total_downloads"] = int(self.data["stats"].get("total_downloads", 0)) + 1
+            self.data["stats"]["total_bytes"] = int(self.data["stats"].get("total_bytes", 0)) + max(0, size_bytes)
+            self.save()
+
+    def export_users_csv(self) -> bytes:
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["user_id", "username", "full_name", "vip", "banned", "downloads_today", "downloads_total", "joined_at"])
+        with self._lock:
+            for rec in self.data["users"].values():
+                uid = int(rec["user_id"])
+                writer.writerow([
+                    uid,
+                    rec.get("username", ""),
+                    rec.get("full_name", ""),
+                    uid in self.data["vip"],
+                    uid in self.data["banned"],
+                    rec.get("downloads_today", 0),
+                    rec.get("downloads_total", 0),
+                    rec.get("joined_at", ""),
+                ])
+        return buf.getvalue().encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Media, Formatting, & FFmpeg Helpers
+# ---------------------------------------------------------------------------
+
+PORNHUB_URL_RE = re.compile(
+    r"https?://(?:(?:www|m|rt|cn|de|es|fr|it|jp|nl|pl|pt|cz)\.)?"
+    r"pornhub(?:premium)?\.com/(?:view_video\.php\?viewkey=[A-Za-z0-9_-]+|shorties/[A-Za-z0-9_-]+|embed/[A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+
+SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+
+def extract_pornhub_url(text: str) -> str | None:
+    if not text:
+        return None
+    m = PORNHUB_URL_RE.search(text.strip())
+    return m.group(0) if m else None
+
+
+def sanitize_filename(name: str, max_length: int = 90) -> str:
+    cleaned = re.sub(r'[\\/*?:"<>|\r\n\t]+', "_", name or "video").strip(" ._")
+    return (cleaned or "video")[:max_length]
+
+
+def format_bytes(num_bytes: float) -> str:
+    units = ("B", "KB", "MB", "GB", "TB")
+    size = float(max(0.0, num_bytes))
+    for unit in units:
+        if size < 1024.0 or unit == units[-1]:
+            return f"{size:.2f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024.0
+    return f"{size:.2f} TB"
+
+
+def format_duration(seconds: int | float | str | None) -> str:
+    if seconds is None:
+        return "Unknown"
+    if isinstance(seconds, str):
+        s = seconds.strip()
+        if ":" in s:
+            return s
+        try:
+            seconds = int(float(s))
+        except ValueError:
+            return s or "Unknown"
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
+
+
+def format_eta(seconds: float | None) -> str:
+    if seconds is None or seconds < 0 or math.isinf(seconds) or math.isnan(seconds):
+        return "--:--"
+    return format_duration(int(seconds))
+
+
+def progress_bar(current: float, total: float, width: int = 12) -> str:
+    if total <= 0:
+        return "▱" * width
+    ratio = min(1.0, max(0.0, current / total))
+    filled = int(round(ratio * width))
+    return "▰" * filled + "▱" * (width - filled)
+
+
+def normalize_thumbnail_jpeg(raw_bytes: bytes, dest_path: Path) -> Path | None:
+    """Resize any image bytes to a <=320x320 JPEG suitable for Telegram video thumbnails."""
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            rgb = img.convert("RGB")
+            rgb.thumbnail((320, 320))
+            rgb.save(dest_path, format="JPEG", quality=85, optimize=True)
+        return dest_path
+    except Exception as exc:
+        logger.debug("Thumbnail normalization failed: %s", exc)
+        return None
+
+
+async def download_thumbnail(url: str | None, dest_path: Path) -> Path | None:
+    if not url:
+        return None
+    try:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return None
+                raw = await resp.read()
+                if not raw:
+                    return None
+                return normalize_thumbnail_jpeg(raw, dest_path)
+    except Exception as exc:
+        logger.debug("Thumbnail fetch failed: %s", exc)
+        return None
+
+
+@dataclass(slots=True)
+class ProbeInfo:
+    duration: int = 0
+    width: int = 0
+    height: int = 0
+
+
+async def probe_video(file_path: Path) -> ProbeInfo:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not file_path.exists():
+        return ProbeInfo()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffprobe,
+            "-v", "error",
+            "-print_format", "json",
+            "-show_format", "-show_streams",
+            str(file_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=25)
+        if proc.returncode != 0:
+            return ProbeInfo()
+        data = json.loads(stdout.decode("utf-8", errors="ignore"))
+        dur = int(float(data.get("format", {}).get("duration", 0) or 0))
+        w = h = 0
+        for st in data.get("streams", []):
+            if st.get("codec_type") == "video":
+                w = int(st.get("width", 0) or 0)
+                h = int(st.get("height", 0) or 0)
+                if not dur and st.get("duration"):
+                    dur = int(float(st["duration"]))
+                break
+        return ProbeInfo(duration=dur, width=w, height=h)
+    except Exception as exc:
+        logger.debug("ffprobe failed: %s", exc)
+        return ProbeInfo()
+
+
+async def extract_audio_mp3(video_path: Path, out_path: Path, ffmpeg_bin: str | None = None) -> Path:
+    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is not installed on this server.")
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg, "-y", "-i", str(video_path),
+        "-vn", "-acodec", "libmp3lame", "-q:a", "2",
+        str(out_path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
+    if proc.returncode != 0 or not out_path.exists():
+        raise RuntimeError(f"Audio extraction failed: {stderr.decode(errors='ignore')[-300:]}")
+    return out_path
+
+
+TIMESTAMP_RE = re.compile(r"^(?:(?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?|\d+(?:\.\d+)?)$")
+
+
+def is_valid_timestamp(ts: str) -> bool:
+    return bool(TIMESTAMP_RE.match((ts or "").strip()))
+
+
+async def trim_video_clip(
+    video_path: Path,
+    out_path: Path,
+    start: str,
+    end: str,
+    ffmpeg_bin: str | None = None,
+) -> Path:
+    if not is_valid_timestamp(start) or not is_valid_timestamp(end):
+        raise ValueError("Invalid timestamp format. Use HH:MM:SS, MM:SS, or seconds.")
+    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is not installed on this server.")
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg, "-y", "-ss", start, "-to", end,
+        "-i", str(video_path), "-c", "copy", "-movflags", "+faststart",
+        str(out_path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=600)
+    if proc.returncode != 0 or not out_path.exists():
+        raise RuntimeError(f"Clip trimming failed: {stderr.decode(errors='ignore')[-300:]}")
+    return out_path
+
+
+async def split_large_video(
+    video_path: Path,
+    max_part_mb: int,
+    work_dir: Path,
+    ffmpeg_bin: str | None = None,
+) -> list[Path]:
+    """Split a video larger than Telegram's upload cap into sequential MP4 parts."""
+    size_bytes = video_path.stat().st_size
+    max_bytes = max(50, max_part_mb - 20) * 1024 * 1024
+    if size_bytes <= max_bytes:
+        return [video_path]
+
+    ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError(
+            f"File is {format_bytes(size_bytes)} (> {max_part_mb} MB) and ffmpeg is missing for splitting."
+        )
+    probe = await probe_video(video_path)
+    num_parts = math.ceil(size_bytes / max_bytes)
+    seg_time = max(30, int(probe.duration / num_parts)) if probe.duration > 0 else 600
+    pattern = work_dir / f"{video_path.stem}_part%02d.mp4"
+
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg, "-y", "-i", str(video_path),
+        "-c", "copy", "-map", "0",
+        "-f", "segment", "-segment_time", str(seg_time),
+        "-reset_timestamps", "1",
+        str(pattern),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await asyncio.wait_for(proc.communicate(), timeout=900)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg split failed: {stderr.decode(errors='ignore')[-300:]}")
+    parts = sorted(work_dir.glob(f"{video_path.stem}_part*.mp4"))
+    return parts or [video_path]
+
+
+# ---------------------------------------------------------------------------
+# Fast 512 KB Parallel MTProto Uploader (Telethon + cryptg)
+# ---------------------------------------------------------------------------
+
+async def fast_upload_file(
+    client: TelegramClient,
+    file_path: Path,
+    workers: int,
+    global_slots: asyncio.Semaphore,
+    progress_cb: Callable[[int, int], Any] | None = None,
+    stop_event: threading.Event | None = None,
+) -> InputFile | InputFileBig:
+    """Parallel 512 KB chunk MTProto uploader matching hqporner-dl-bot."""
+    file_size = file_path.stat().st_size
+    if file_size == 0:
+        raise RuntimeError("Cannot upload an empty file.")
+
+    part_size = 512 * 1024  # 512 KB max MTProto chunk
+    is_big = file_size > 10 * 1024 * 1024
+    part_count = (file_size + part_size - 1) // part_size
+    file_id = generate_random_long()
+    uploaded = 0
+    md5_hash = hashlib.md5() if not is_big else None
+    part_queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=workers * 2)
+
+    async def _reader() -> None:
+        with file_path.open("rb") as fh:
+            for part_idx in range(part_count):
+                if stop_event and stop_event.is_set():
+                    break
+                chunk = fh.read(part_size)
+                if md5_hash is not None:
+                    md5_hash.update(chunk)
+                await part_queue.put((part_idx, chunk))
+        for _ in range(workers):
+            await part_queue.put(None)
+
+    async def _worker() -> None:
+        nonlocal uploaded
+        while True:
+            item = await part_queue.get()
+            if item is None:
+                part_queue.task_done()
+                return
+            part_idx, chunk = item
+            try:
+                if stop_event and stop_event.is_set():
+                    raise asyncio.CancelledError()
+                req = (
+                    SaveBigFilePartRequest(file_id, part_idx, part_count, chunk)
+                    if is_big
+                    else SaveFilePartRequest(file_id, part_idx, chunk)
+                )
+                for attempt in range(4):
+                    try:
+                        async with global_slots:
+                            ok = await client(req)
+                        if ok:
+                            break
+                    except FloodWaitError as fw:
+                        await asyncio.sleep(fw.seconds + 1)
+                    except Exception:
+                        if attempt == 3:
+                            raise
+                        await asyncio.sleep(1.5 * (attempt + 1))
+                uploaded += len(chunk)
+                if progress_cb:
+                    res = progress_cb(min(uploaded, file_size), file_size)
+                    if inspect.isawaitable(res):
+                        await res
+            finally:
+                part_queue.task_done()
+
+    reader_task = asyncio.create_task(_reader())
+    worker_tasks = [asyncio.create_task(_worker()) for _ in range(workers)]
+    try:
+        await asyncio.gather(reader_task, *worker_tasks)
+    except BaseException:
+        reader_task.cancel()
+        for wt in worker_tasks:
+            wt.cancel()
+        raise
+
+    if stop_event and stop_event.is_set():
+        raise asyncio.CancelledError()
+
+    if is_big:
+        return InputFileBig(id=file_id, parts=part_count, name=file_path.name)
+    return InputFile(
+        id=file_id,
+        parts=part_count,
+        name=file_path.name,
+        md5_checksum=md5_hash.hexdigest() if md5_hash else "",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pornhub API v6 Service + Metadata TTL Cache
+# ---------------------------------------------------------------------------
+
+@dataclass(slots=True)
+class VideoMeta:
+    url: str
+    title: str
+    duration: str = "Unknown"
+    views: str = "Unknown"
+    author: str = "Unknown"
+    thumbnail_url: str | None = None
+    qualities: list[str] = field(default_factory=list)
+    raw_video: Any = None
+
+
+@dataclass(slots=True)
+class SearchHit:
+    url: str
+    title: str
+    duration: str = ""
+    views: str = ""
+    thumbnail_url: str | None = None
+
+
+def _safe_attr(obj: Any, *names: str, default: Any = None) -> Any:
+    for name in names:
+        try:
+            val = getattr(obj, name, None)
+            if val is not None:
+                return val
+        except Exception:
+            continue
+    return default
+
+
+def _normalize_qualities(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    nums: set[int] = set()
+    extras: list[str] = []
+    for item in raw:
+        text = str(item).strip().lower().rstrip("p")
+        if text.isdigit():
+            nums.add(int(text))
+        elif text:
+            extras.append(str(item).strip())
+    return [f"{q}p" for q in sorted(nums, reverse=True)] + extras
+
+
+class MetadataCache:
+    """Bounded LRU + TTL cache for Pornhub VideoMeta objects."""
+
+    def __init__(self, ttl_sec: int = 900, max_items: int = 256) -> None:
+        self.ttl_sec = ttl_sec
+        self.max_items = max_items
+        self._store: OrderedDict[str, tuple[float, VideoMeta]] = OrderedDict()
+
+    def get(self, url: str) -> VideoMeta | None:
+        entry = self._store.get(url)
+        if not entry:
+            return None
+        ts, meta = entry
+        if time.monotonic() - ts > self.ttl_sec:
+            self._store.pop(url, None)
+            return None
+        self._store.move_to_end(url)
+        return meta
+
+    def set(self, url: str, meta: VideoMeta) -> None:
+        self._store[url] = (time.monotonic(), meta)
+        self._store.move_to_end(url)
+        while len(self._store) > self.max_items:
+            self._store.popitem(last=False)
+
+
+class PornhubService:
+    """Async wrapper over EchterAlsFake/unofficial-api-for-pornhub (pornhub_api v6)."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.cache = MetadataCache(ttl_sec=cfg.meta_cache_ttl_sec)
+        self._api_sem = asyncio.Semaphore(cfg.api_concurrency)
+        self._client = self._build_client()
+
+    def _build_client(self) -> PHClient:
+        rc_kwargs: dict[str, Any] = {}
+        if self.cfg.proxy_url:
+            rc_kwargs["proxy"] = self.cfg.proxy_url
+        if self.cfg.max_bandwidth_mbps is not None:
+            rc_kwargs["max_bandwidth_mb"] = self.cfg.max_bandwidth_mbps
+        if self.cfg.ffmpeg_path:
+            rc_kwargs["ffmpeg_path"] = self.cfg.ffmpeg_path
+
+        if rc_kwargs:
+            try:
+                from base_api import RuntimeConfig  # type: ignore
+
+                sig = inspect.signature(RuntimeConfig)
+                filtered = {k: v for k, v in rc_kwargs.items() if k in sig.parameters}
+                rc = RuntimeConfig(**filtered)
+                csig = inspect.signature(PHClient)
+                if "config" in csig.parameters:
+                    return PHClient(config=rc)
+                if "runtime_config" in csig.parameters:
+                    return PHClient(runtime_config=rc)
+            except Exception as exc:
+                logger.warning("RuntimeConfig setup skipped (%s); using default Client.", exc)
+        return PHClient()
+
+    async def _hydrate_video(self, video: Any) -> None:
+        load_fields = getattr(video, "load_fields", None)
+        if callable(load_fields):
+            for field_name in (
+                "title", "duration", "views", "author", "image",
+                "thumbnail", "available_qualities", "video_qualities",
+            ):
+                try:
+                    res = load_fields(field_name)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    continue
+
+    async def get_metadata(self, url: str, use_cache: bool = True) -> VideoMeta:
+        if use_cache:
+            cached = self.cache.get(url)
+            if cached is not None:
+                return cached
+
+        async with self._api_sem:
+            video = await self._client.get_video(url)
+            await self._hydrate_video(video)
+
+        title = str(_safe_attr(video, "title", default="Untitled Video"))
+        duration = str(_safe_attr(video, "duration", "length", default="Unknown"))
+        views_raw = _safe_attr(video, "views", default="Unknown")
+        views = f"{views_raw:,}" if isinstance(views_raw, int) else str(views_raw)
+
+        author_obj = _safe_attr(video, "author", "channel", "uploader")
+        if author_obj is not None and hasattr(author_obj, "name"):
+            author = str(author_obj.name)
+        elif author_obj is not None:
+            author = str(author_obj)
+        else:
+            stars = _safe_attr(video, "pornstars", default=[])
+            author = ", ".join(getattr(p, "name", str(p)) for p in list(stars)[:3]) if stars else "Unknown"
+
+        thumb = _safe_attr(video, "image", "thumbnail", "thumbnail_url", "thumb")
+        raw_q = _safe_attr(video, "available_qualities", "video_qualities", "qualities", default=[])
+        meta = VideoMeta(
+            url=str(_safe_attr(video, "url", default=url)),
+            title=title,
+            duration=duration,
+            views=views,
+            author=author,
+            thumbnail_url=str(thumb) if thumb else None,
+            qualities=_normalize_qualities(raw_q),
+            raw_video=video,
+        )
+        self.cache.set(url, meta)
+        self.cache.set(meta.url, meta)
+        return meta
+
+    async def search(self, query: str, limit: int | None = None) -> list[SearchHit]:
+        max_items = limit or self.cfg.max_fetch_results
+        search_fn = getattr(self._client, "search", None) or getattr(self._client, "search_videos", None)
+        if not callable(search_fn):
+            raise RuntimeError("Installed pornhub_api does not expose a search method.")
+
+        async with self._api_sem:
+            raw = search_fn(query)
+            if inspect.isawaitable(raw):
+                raw = await raw
+
+        hits: list[SearchHit] = []
+
+        def _extract(item: Any) -> SearchHit | None:
+            if hasattr(item, "succeeded") and hasattr(item, "unwrap"):
+                if not item.succeeded:
+                    return None
+                item = item.unwrap()
+            u = _safe_attr(item, "url")
+            if not u:
+                return None
+            t = str(_safe_attr(item, "title", default="Untitled Video"))
+            d = str(_safe_attr(item, "duration", "length", default=""))
+            v_raw = _safe_attr(item, "views", default="")
+            v = f"{v_raw:,}" if isinstance(v_raw, int) else str(v_raw)
+            th = _safe_attr(item, "image", "thumbnail", "thumbnail_url", "thumb")
+            return SearchHit(url=str(u), title=t, duration=d, views=v, thumbnail_url=str(th) if th else None)
+
+        if hasattr(raw, "__aiter__"):
+            async for entry in raw:
+                hit = _extract(entry)
+                if hit:
+                    hits.append(hit)
+                if len(hits) >= max_items:
+                    break
+        else:
+            for entry in raw:
+                hit = _extract(entry)
+                if hit:
+                    hits.append(hit)
+                if len(hits) >= max_items:
+                    break
+
+        return hits
+
+    async def download(
+        self,
+        video: Any,
+        output_dir: Path,
+        quality: str = "best",
+        remux: bool = True,
+        stop_event: threading.Event | None = None,
+        callback: Callable[[int, int | None], None] | None = None,
+        thumbnail_bytes: bytes | None = None,
+    ) -> Path:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        before = {p.resolve() for p in output_dir.iterdir() if p.is_file()}
+
+        cfg_sig = inspect.signature(DownloadConfigHLS)
+        cfg_kwargs: dict[str, Any] = {"quality": quality, "path": str(output_dir)}
+        optional = {
+            "remux": remux,
+            "callback": callback,
+            "stop_event": stop_event,
+            "return_report": True,
+            "cleanup_on_stop": True,
+            "metadata": video,
+            "thumbnail": thumbnail_bytes,
+        }
+        for k, v in optional.items():
+            if v is not None and k in cfg_sig.parameters:
+                cfg_kwargs[k] = v
+
+        dl_cfg = DownloadConfigHLS(**cfg_kwargs)
+        dl_sig = inspect.signature(video.download)
+        coro = video.download(configuration=dl_cfg) if "configuration" in dl_sig.parameters else video.download(dl_cfg)
+        result = await asyncio.wait_for(coro, timeout=self.cfg.download_timeout_sec)
+
+        if stop_event and stop_event.is_set():
+            raise DownloadCancelled("Download cancelled by user.")
+
+        out_path = self._locate_output(result, output_dir, before)
+        if not out_path or not out_path.exists():
+            raise DownloadFailed("Download finished, but no output media file was found.")
+        return out_path
+
+    @staticmethod
+    def _locate_output(result: Any, output_dir: Path, before: set[Path]) -> Path | None:
+        if isinstance(result, (str, Path)) and Path(result).exists():
+            return Path(result)
+        if isinstance(result, dict):
+            for k in ("path", "output_path", "file_path", "filepath"):
+                if result.get(k) and Path(result[k]).exists():
+                    return Path(result[k])
+        for attr in ("path", "output_path", "file_path", "filepath"):
+            val = getattr(result, attr, None)
+            if val and Path(val).exists():
+                return Path(val)
+        candidates = [
+            p for p in output_dir.iterdir()
+            if p.is_file() and p.resolve() not in before
+            and p.suffix.lower() in {".mp4", ".ts", ".mkv", ".webm", ".mov"}
+        ]
+        return max(candidates, key=lambda p: p.stat().st_size) if candidates else None
+
+
+def friendly_error(exc: Exception) -> str:
+    if isinstance(exc, (DownloadCancelled, asyncio.CancelledError)):
+        return "Download cancelled."
+    if isinstance(exc, asyncio.TimeoutError):
+        return "Operation timed out. Try a lower quality or retry later."
+    if isinstance(exc, NotFound):
+        return "Video not found. Verify the link is public and valid."
+    if isinstance(exc, VideoUnavailable):
+        return "This video is unavailable, private, or removed."
+    if isinstance(exc, RegionBlocked):
+        return "This video is region-blocked for the server. Configure PROXY_URL in .env."
+    if isinstance(exc, BotDetection):
+        return "Blocked by anti-bot protection. Retry later or configure PROXY_URL."
+    if isinstance(exc, ProxyError):
+        return "Proxy connection failed. Check PROXY_URL in .env."
+    if isinstance(exc, NetworkError):
+        return f"Network error: {exc}"
+    if isinstance(exc, DownloadFailed):
+        return f"Download failed: {exc}"
+    return str(exc)
+
+
+# ---------------------------------------------------------------------------
+# Runtime Job & Callback State
+# ---------------------------------------------------------------------------
+
+@dataclass(slots=True)
+class DownloadJob:
+    job_id: str
+    user_id: int
+    chat_id: int
+    url: str
+    title: str
+    quality: str
+    mode: str = "video"  # video | audio | clip
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    task: asyncio.Task | None = None
+    created_at: float = field(default_factory=time.monotonic)
+
+
+class RuntimeState:
+    def __init__(self) -> None:
+        self.tokens: dict[str, tuple[str, float]] = {}
+        self.search_sessions: dict[str, tuple[str, list[SearchHit], float]] = {}
+        self.jobs: dict[str, DownloadJob] = {}
+        self.user_jobs: dict[int, set[str]] = {}
+        self.cmd_cooldowns: dict[int, float] = {}
+        self.dl_cooldowns: dict[int, float] = {}
+
+    def put_url(self, url: str) -> str:
+        if len(self.tokens) > 800:
+            cutoff = time.monotonic() - 3600
+            for k in [k for k, (_, ts) in self.tokens.items() if ts < cutoff]:
+                self.tokens.pop(k, None)
+        tok = secrets.token_urlsafe(6)
+        self.tokens[tok] = (url, time.monotonic())
+        return tok
+
+    def get_url(self, tok: str) -> str | None:
+        entry = self.tokens.get(tok)
+        return entry[0] if entry else None
+
+    def put_search(self, query: str, hits: list[SearchHit]) -> str:
+        if len(self.search_sessions) > 200:
+            cutoff = time.monotonic() - 1800
+            for k in [k for k, (_, _, ts) in self.search_sessions.items() if ts < cutoff]:
+                self.search_sessions.pop(k, None)
+        sid = secrets.token_hex(4)
+        self.search_sessions[sid] = (query, hits, time.monotonic())
+        return sid
+
+    def get_search(self, sid: str) -> tuple[str, list[SearchHit]] | None:
+        entry = self.search_sessions.get(sid)
+        return (entry[0], entry[1]) if entry else None
+
+    def add_job(self, job: DownloadJob) -> None:
+        self.jobs[job.job_id] = job
+        self.user_jobs.setdefault(job.user_id, set()).add(job.job_id)
+
+    def remove_job(self, job_id: str) -> None:
+        job = self.jobs.pop(job_id, None)
+        if job:
+            s = self.user_jobs.get(job.user_id)
+            if s:
+                s.discard(job_id)
+                if not s:
+                    self.user_jobs.pop(job.user_id, None)
+
+    def cancel_job(self, job_id: str) -> bool:
+        job = self.jobs.get(job_id)
+        if not job:
+            return False
+        job.stop_event.set()
+        if job.task and not job.task.done():
+            job.task.cancel()
+        return True
+
+    def cancel_user_jobs(self, user_id: int) -> int:
+        ids = list(self.user_jobs.get(user_id, set()))
+        for jid in ids:
+            self.cancel_job(jid)
+        return len(ids)
+
+    def cancel_all(self) -> int:
+        ids = list(self.jobs.keys())
+        for jid in ids:
+            self.cancel_job(jid)
+        return len(ids)
+
+
+# ---------------------------------------------------------------------------
+# Optional HTTP Healthcheck Server (for Render / Koyeb / Railway / VPS)
+# ---------------------------------------------------------------------------
+
+async def start_health_server(port: int) -> asyncio.AbstractServer | None:
+    if port <= 0:
+        return None
+
+    async def _handle(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await asyncio.wait_for(_reader.read(1024), timeout=2)
+            body = b'{"status":"ok","service":"pornhub-dl-bot"}'
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                + body
+            )
+            writer.write(resp)
+            await writer.drain()
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(_handle, "0.0.0.0", port)
+    logger.info("Healthcheck HTTP server listening on port %d", port)
+    return server
+
+
+# ---------------------------------------------------------------------------
+# Main Bot Application
+# ---------------------------------------------------------------------------
+
+class PornhubBotApp:
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.storage = StorageBackend(cfg)
+        self.ph = PornhubService(cfg)
+        self.state = RuntimeState()
+        self.dl_sem = asyncio.Semaphore(cfg.max_concurrent_downloads)
+        self.upload_slots = asyncio.Semaphore(cfg.global_upload_slots)
+        self.client = TelegramClient(
+            session=str(cfg.bot_data_file.parent / "pornhub_bot_session"),
+            api_id=cfg.api_id,
+            api_hash=cfg.api_hash,
+        )
+
+    # --- Access, Cooldown, & Force-Sub Guards ---
+
+    async def _check_access(self, event: Any, is_command: bool = True) -> bool:
+        user_id = event.sender_id
+        if not user_id:
+            return False
+        sender = await event.get_sender()
+        username = getattr(sender, "username", "") or ""
+        first = getattr(sender, "first_name", "") or ""
+        last = getattr(sender, "last_name", "") or ""
+        full_name = f"{first} {last}".strip()
+        self.storage.get_user(user_id, username=username, full_name=full_name)
+
+        if self.storage.is_banned(user_id):
+            await self._reply_or_answer(event, "🚫 You are banned from using this bot.")
+            return False
+        if not self.storage.is_allowed(user_id):
+            await self._reply_or_answer(event, "🔒 This bot is restricted to authorized users.")
+            return False
+        if self.storage.data["settings"].get("maintenance") and not self.storage.is_admin(user_id):
+            await self._reply_or_answer(event, "🛠 The bot is currently in maintenance mode. Please try again later.")
+            return False
+
+        # Force-sub channel check
+        force_ch = self.storage.data["settings"].get("force_sub_channel", "").strip()
+        if force_ch and not self.storage.is_admin(user_id):
+            for ch in [c.strip() for c in force_ch.split(",") if c.strip()]:
+                try:
+                    await self.client(tl_functions.channels.GetParticipantRequest(ch, user_id))
+                except UserNotParticipantError:
+                    join_url = f"https://t.me/{ch.lstrip('@')}"
+                    await self._reply_or_answer(
+                        event,
+                        f"📢 Please join <b>{escape(ch)}</b> to use this bot.",
+                        buttons=[[Button.url(f"Join {ch}", join_url)]],
+                    )
+                    return False
+                except Exception:
+                    pass
+
+        if is_command and not self.storage.is_vip(user_id) and self.cfg.command_cooldown_sec > 0:
+            now = time.monotonic()
+            last_ts = self.state.cmd_cooldowns.get(user_id, 0.0)
+            wait = self.cfg.command_cooldown_sec - (now - last_ts)
+            if wait > 0:
+                await self._reply_or_answer(event, f"⏳ Slow down — wait {wait:.0f}s.")
+                return False
+            self.state.cmd_cooldowns[user_id] = now
+
+        return True
+
+    async def _reply_or_answer(self, event: Any, text: str, buttons: Any = None) -> None:
+        if isinstance(event, events.CallbackQuery.Event):
+            try:
+                await event.answer(re.sub(r"<[^>]+>", "", text)[:190], alert=True)
+            except Exception:
+                pass
+        else:
+            await event.reply(text, parse_mode="html", buttons=buttons, link_preview=False)
+
+    async def _safe_edit(self, msg: Any, text: str, buttons: Any = None) -> None:
+        try:
+            await msg.edit(text, parse_mode="html", buttons=buttons, link_preview=False)
+        except MessageNotModifiedError:
+            pass
+        except FloodWaitError as fw:
+            await asyncio.sleep(min(fw.seconds, 10))
+        except Exception as exc:
+            logger.debug("Edit skipped: %s", exc)
+
+    async def _log_event(self, text: str) -> None:
+        ch = self.storage.data["settings"].get("log_channel_id")
+        if not ch:
+            return
+        try:
+            await self.client.send_message(int(ch), text, parse_mode="html", link_preview=False)
+        except Exception as exc:
+            logger.debug("Log channel mirror failed: %s", exc)
+
+    # --- UI Builders (Modern HTML <blockquote> cards) ---
+
+    def _video_card_text(self, meta: VideoMeta) -> str:
+        return (
+            f"🎬 <b>{escape(meta.title)}</b>\n"
+            f"<blockquote>"
+            f"👤 <b>Creator:</b> {escape(meta.author)}\n"
+            f"⏱ <b>Duration:</b> {escape(format_duration(meta.duration))}\n"
+            f"👁 <b>Views:</b> {escape(meta.views)}\n"
+            f"🔗 <a href=\"{escape(meta.url, quote=True)}\">Open on Pornhub</a>"
+            f"</blockquote>\n"
+            f"Select a quality below:"
+        )
+
+    def _quality_buttons(self, tok: str, qualities: list[str], is_fav: bool = False) -> list[list[Any]]:
+        choices = qualities if qualities else ["1080p", "720p", "480p", "240p"]
+        rows: list[list[Any]] = []
+        row: list[Any] = []
+        for q in choices:
+            row.append(Button.inline(f"🎬 {q}", data=f"dl:{tok}:{q}".encode()))
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([
+            Button.inline("⭐ Best", data=f"dl:{tok}:best".encode()),
+            Button.inline("🪶 Worst", data=f"dl:{tok}:worst".encode()),
+        ])
+        rows.append([
+            Button.inline("🎵 MP3 Audio", data=f"aud:{tok}".encode()),
+            Button.inline("💔 Unfavorite" if is_fav else "❤️ Favorite", data=f"fav:{tok}".encode()),
+        ])
+        rows.append([Button.inline("✖ Close", data=b"close")])
+        return rows
+
+    def _settings_text_and_buttons(self, rec: dict[str, Any]) -> tuple[str, list[list[Any]]]:
+        text = (
+            "⚙️ <b>Download Settings</b>\n"
+            "<blockquote>"
+            f"🎬 <b>Default Quality:</b> <code>{escape(str(rec['default_quality']).upper())}</code>\n"
+            f"⚡ <b>Auto-Download:</b> {'ON' if rec['auto_download'] else 'OFF'}\n"
+            f"📦 <b>Upload Mode:</b> {'Document' if rec['send_as_document'] else 'Video'}\n"
+            f"🙈 <b>Spoiler Blur:</b> {'ON' if rec['use_spoiler'] else 'OFF'}\n"
+            f"🖼 <b>Thumbnails:</b> {'ON' if rec['attach_thumbnail'] else 'OFF'}\n"
+            f"🎞 <b>FFmpeg MP4 Remux:</b> {'ON' if rec['remux_mp4'] else 'OFF'}\n"
+            f"📄 <b>Search Page Size:</b> {rec['page_size']}"
+            "</blockquote>"
+        )
+        qualities = ["ask", "best", "1080p", "720p", "480p", "worst"]
+        q_row1 = [
+            Button.inline(f"{'✅ ' if rec['default_quality'] == q else ''}{q.upper()}", data=f"set:q:{q}".encode())
+            for q in qualities[:3]
+        ]
+        q_row2 = [
+            Button.inline(f"{'✅ ' if rec['default_quality'] == q else ''}{q.upper()}", data=f"set:q:{q}".encode())
+            for q in qualities[3:]
+        ]
+        buttons = [
+            q_row1,
+            q_row2,
+            [
+                Button.inline(f"⚡ Auto-DL: {'ON' if rec['auto_download'] else 'OFF'}", data=b"set:auto"),
+                Button.inline(f"📦 {'Document' if rec['send_as_document'] else 'Video'}", data=b"set:doc"),
+            ],
+            [
+                Button.inline(f"🙈 Spoiler: {'ON' if rec['use_spoiler'] else 'OFF'}", data=b"set:spoiler"),
+                Button.inline(f"🖼 Thumbs: {'ON' if rec['attach_thumbnail'] else 'OFF'}", data=b"set:thumb"),
+            ],
+            [
+                Button.inline(f"🎞 Remux: {'ON' if rec['remux_mp4'] else 'OFF'}", data=b"set:remux"),
+                Button.inline(f"📄 Page: {rec['page_size']}", data=b"set:page"),
+            ],
+            [Button.inline("✖ Close", data=b"close")],
+        ]
+        return text, buttons
+
+    def _search_page_view(self, sid: str, page: int, page_size: int) -> tuple[str, list[list[Any]]]:
+        sess = self.state.get_search(sid)
+        if not sess:
+            return "⌛ Search session expired. Please run <code>/search</code> again.", [[Button.inline("✖ Close", data=b"close")]]
+        query, hits = sess
+        total_pages = max(1, math.ceil(len(hits) / page_size))
+        page = max(0, min(page, total_pages - 1))
+        start = page * page_size
+        chunk = hits[start : start + page_size]
+
+        lines = [f"🔎 <b>Search:</b> <code>{escape(query)}</code> (Page {page + 1}/{total_pages})\n<blockquote>"]
+        num_row: list[Any] = []
+        for idx, hit in enumerate(chunk, start=1):
+            dur = f" • ⏱ {escape(hit.duration)}" if hit.duration else ""
+            views = f" • 👁 {escape(hit.views)}" if hit.views else ""
+            lines.append(f"<b>{idx}.</b> {escape(hit.title[:70])}{dur}{views}")
+            tok = self.state.put_url(hit.url)
+            num_row.append(Button.inline(str(idx), data=f"pick:{tok}".encode()))
+        lines.append("</blockquote>\nTap a number to open download options:")
+
+        buttons: list[list[Any]] = [num_row]
+        nav: list[Any] = []
+        if page > 0:
+            nav.append(Button.inline("◀ Prev", data=f"sp:{sid}:{page - 1}".encode()))
+        if page < total_pages - 1:
+            nav.append(Button.inline("Next ▶", data=f"sp:{sid}:{page + 1}".encode()))
+        if nav:
+            buttons.append(nav)
+        buttons.append([Button.inline("✖ Close", data=b"close")])
+        return "\n".join(lines), buttons
+
+    # --- Core Download & Upload Pipeline ---
+
+    async def _present_video_card(self, event: Any, url: str) -> None:
+        user_id = event.sender_id
+        rec = self.storage.get_user(user_id)
+        status = (
+            await event.respond("🔍 <i>Fetching video metadata…</i>", parse_mode="html")
+            if isinstance(event, events.CallbackQuery.Event)
+            else await event.reply("🔍 <i>Fetching video metadata…</i>", parse_mode="html")
+        )
+        try:
+            meta = await self.ph.get_metadata(url)
+        except Exception as exc:
+            await self._safe_edit(status, f"⚠️ {escape(friendly_error(exc))}")
+            return
+
+        if rec.get("auto_download") and rec.get("default_quality", "ask") != "ask":
+            await self._enqueue_job(
+                status_msg=status,
+                user_id=user_id,
+                chat_id=event.chat_id,
+                url=meta.url,
+                quality=rec["default_quality"],
+                meta=meta,
+            )
+            return
+
+        tok = self.state.put_url(meta.url)
+        is_fav = any(f.get("url") == meta.url for f in rec.get("favorites", []))
+        buttons = self._quality_buttons(tok, meta.qualities, is_fav=is_fav)
+        caption = self._video_card_text(meta)
+
+        if meta.thumbnail_url and rec.get("attach_thumbnail", True):
+            try:
+                await self.client.send_file(
+                    event.chat_id,
+                    file=meta.thumbnail_url,
+                    caption=caption,
+                    parse_mode="html",
+                    buttons=buttons,
+                )
+                await status.delete()
+                return
+            except Exception as exc:
+                logger.debug("Remote thumbnail preview skipped: %s", exc)
+
+        await self._safe_edit(status, caption, buttons=buttons)
+
+    async def _enqueue_job(
+        self,
+        status_msg: Any,
+        user_id: int,
+        chat_id: int,
+        url: str,
+        quality: str,
+        mode: str = "video",
+        meta: VideoMeta | None = None,
+        custom_name: str | None = None,
+        clip_range: tuple[str, str] | None = None,
+    ) -> None:
+        if self.storage.data["settings"].get("paused") and not self.storage.is_admin(user_id):
+            await self._safe_edit(status_msg, "⏸ Downloads are temporarily paused by an admin.")
+            return
+
+        is_vip = self.storage.is_vip(user_id)
+        rec = self.storage.get_user(user_id)
+
+        if not is_vip:
+            if len(self.state.jobs) >= self.cfg.max_queue_size:
+                await self._safe_edit(status_msg, "⚠️ Server download queue is full. Try again shortly.")
+                return
+            if len(self.state.user_jobs.get(user_id, set())) >= self.cfg.max_user_concurrent_downloads:
+                await self._safe_edit(
+                    status_msg,
+                    f"⚠️ You already have {self.cfg.max_user_concurrent_downloads} active download(s). "
+                    "Use /cancel to stop it first.",
+                )
+                return
+            if self.cfg.daily_download_limit > 0 and rec["downloads_today"] >= self.cfg.daily_download_limit:
+                await self._safe_edit(
+                    status_msg,
+                    f"⚠️ Daily download limit reached ({rec['downloads_today']}/{self.cfg.daily_download_limit}).",
+                )
+                return
+            now = time.monotonic()
+            last_dl = self.state.dl_cooldowns.get(user_id, 0.0)
+            wait = self.cfg.download_cooldown_sec - (now - last_dl)
+            if wait > 0:
+                await self._safe_edit(status_msg, f"⏳ Please wait {wait:.0f}s before starting another download.")
+                return
+            self.state.dl_cooldowns[user_id] = now
+
+        job = DownloadJob(
+            job_id=secrets.token_hex(4),
+            user_id=user_id,
+            chat_id=chat_id,
+            url=url,
+            title=meta.title if meta else url,
+            quality=quality,
+            mode=mode,
+        )
+        self.state.add_job(job)
+
+        async def _runner() -> None:
+            base_dir = self.cfg.download_dir or Path(tempfile.gettempdir())
+            work_dir = base_dir / f"phdl_{job.job_id}"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            loop = asyncio.get_running_loop()
+            cancel_btn = [[Button.inline("🛑 Cancel", data=f"cancel:{job.job_id}".encode())]]
+            last_edit = [0.0]
+            spin_idx = [0]
+
+            try:
+                if self.dl_sem.locked():
+                    await self._safe_edit(
+                        status_msg,
+                        f"⏳ <b>Queued</b> (position #{len(self.state.jobs)})\n"
+                        f"<blockquote>🎬 {escape(job.title[:80])}\n🎯 Quality: <code>{escape(quality)}</code></blockquote>",
+                        buttons=cancel_btn,
+                    )
+
+                async with self.dl_sem:
+                    local_meta = meta or await self.ph.get_metadata(url)
+                    job.title = local_meta.title
+
+                    # Prepare thumbnail (custom user thumb > video thumbnail)
+                    custom_thumb = self.cfg.custom_thumbs_dir / f"{user_id}.jpg"
+                    thumb_path: Path | None = None
+                    if rec.get("attach_thumbnail", True):
+                        if custom_thumb.exists():
+                            thumb_path = custom_thumb
+                        else:
+                            thumb_path = await download_thumbnail(local_meta.thumbnail_url, work_dir / "thumb.jpg")
+                    thumb_bytes = thumb_path.read_bytes() if thumb_path and thumb_path.exists() else None
+
+                    dl_start = time.monotonic()
+                    await self._safe_edit(
+                        status_msg,
+                        f"⠋ <b>Downloading ({escape(quality)})</b>\n"
+                        f"<blockquote>🎬 {escape(local_meta.title[:80])}\n"
+                        f"<code>{progress_bar(0, 1)}</code> 0.0%</blockquote>",
+                        buttons=cancel_btn,
+                    )
+
+                    def _dl_cb(current: int, total: int | None) -> None:
+                        now = time.monotonic()
+                        if now - last_edit[0] < 3.0 and (not total or current < total):
+                            return
+                        last_edit[0] = now
+                        frame = SPINNER_FRAMES[spin_idx[0] % len(SPINNER_FRAMES)]
+                        spin_idx[0] += 1
+                        elapsed = max(0.1, now - dl_start)
+                        if total and total > 0:
+                            pct = min(100.0, (current / total) * 100.0)
+                            bar = progress_bar(current, total)
+                            eta = format_eta((elapsed / max(1, current)) * max(0, total - current))
+                            stat = f"<code>{bar}</code> <b>{pct:.1f}%</b>\n📦 {current}/{total} • ⏱ ETA {eta}"
+                        else:
+                            stat = f"📦 Downloaded: <b>{format_bytes(current)}</b>"
+                        txt = (
+                            f"{frame} <b>Downloading ({escape(quality)})</b>\n"
+                            f"<blockquote>🎬 {escape(local_meta.title[:80])}\n{stat}</blockquote>"
+                        )
+                        asyncio.run_coroutine_threadsafe(
+                            self._safe_edit(status_msg, txt, buttons=cancel_btn), loop
+                        )
+
+                    media_path = await self.ph.download(
+                        video=local_meta.raw_video,
+                        output_dir=work_dir,
+                        quality=quality,
+                        remux=bool(rec.get("remux_mp4", True)),
+                        stop_event=job.stop_event,
+                        callback=_dl_cb,
+                        thumbnail_bytes=thumb_bytes,
+                    )
+
+                    # Optional post-processing (audio / clip / rename)
+                    stem = sanitize_filename(
+                        f"{rec.get('prefix', '')}{custom_name or local_meta.title}{rec.get('suffix', '')}"
+                    )
+
+                    if mode == "audio":
+                        await self._safe_edit(status_msg, "🎵 <i>Extracting MP3 audio…</i>", buttons=cancel_btn)
+                        media_path = await extract_audio_mp3(
+                            media_path, work_dir / f"{stem}.mp3", self.cfg.ffmpeg_path
+                        )
+                    elif mode == "clip" and clip_range:
+                        await self._safe_edit(
+                            status_msg,
+                            f"✂️ <i>Trimming clip ({escape(clip_range[0])} → {escape(clip_range[1])})…</i>",
+                            buttons=cancel_btn,
+                        )
+                        media_path = await trim_video_clip(
+                            media_path,
+                            work_dir / f"{stem}_clip.mp4",
+                            clip_range[0],
+                            clip_range[1],
+                            self.cfg.ffmpeg_path,
+                        )
+                    else:
+                        target = work_dir / f"{stem}{media_path.suffix or '.mp4'}"
+                        if target != media_path:
+                            media_path.rename(target)
+                            media_path = target
+
+                    # Split if > MAX_UPLOAD_MB
+                    parts = (
+                        [media_path]
+                        if mode == "audio"
+                        else await split_large_video(media_path, self.cfg.max_upload_mb, work_dir, self.cfg.ffmpeg_path)
+                    )
+
+                    total_uploaded_bytes = 0
+                    for part_idx, part_path in enumerate(parts, start=1):
+                        size_bytes = part_path.stat().st_size
+                        total_uploaded_bytes += size_bytes
+                        part_label = f" (Part {part_idx}/{len(parts)})" if len(parts) > 1 else ""
+                        up_start = time.monotonic()
+                        last_edit[0] = 0.0
+
+                        async def _up_cb(current: int, total: int) -> None:
+                            now = time.monotonic()
+                            if now - last_edit[0] < 3.0 and current < total:
+                                return
+                            last_edit[0] = now
+                            frame = SPINNER_FRAMES[spin_idx[0] % len(SPINNER_FRAMES)]
+                            spin_idx[0] += 1
+                            elapsed = max(0.1, now - up_start)
+                            speed = current / elapsed
+                            eta = format_eta((total - current) / max(1.0, speed))
+                            pct = (current / total) * 100.0 if total else 0.0
+                            bar = progress_bar(current, total)
+                            await self._safe_edit(
+                                status_msg,
+                                f"{frame} <b>Uploading to Telegram{part_label}</b>\n"
+                                f"<blockquote>🎬 {escape(local_meta.title[:80])}\n"
+                                f"<code>{bar}</code> <b>{pct:.1f}%</b>\n"
+                                f"📦 {format_bytes(current)} / {format_bytes(total)} • ⚡ {format_bytes(speed)}/s • ⏱ {eta}</blockquote>",
+                                buttons=cancel_btn,
+                            )
+
+                        uploaded_file = await asyncio.wait_for(
+                            fast_upload_file(
+                                client=self.client,
+                                file_path=part_path,
+                                workers=self.cfg.upload_workers,
+                                global_slots=self.upload_slots,
+                                progress_cb=_up_cb,
+                                stop_event=job.stop_event,
+                            ),
+                            timeout=self.cfg.upload_timeout_sec,
+                        )
+
+                        caption = (
+                            f"🎬 <b>{escape(local_meta.title)}{part_label}</b>\n"
+                            f"<blockquote>🎯 <b>Quality:</b> <code>{escape(quality)}</code> • "
+                            f"📦 <b>Size:</b> {format_bytes(size_bytes)}</blockquote>"
+                        )
+
+                        probe = await probe_video(part_path)
+                        if mode == "audio":
+                            attrs = [
+                                DocumentAttributeAudio(
+                                    duration=probe.duration,
+                                    title=local_meta.title[:64],
+                                    performer=local_meta.author[:64],
+                                )
+                            ]
+                            await self.client.send_file(
+                                chat_id,
+                                file=uploaded_file,
+                                caption=caption,
+                                parse_mode="html",
+                                attributes=attrs,
+                                thumb=str(thumb_path) if thumb_path and thumb_path.exists() else None,
+                            )
+                        elif rec.get("send_as_document", False):
+                            await self.client.send_file(
+                                chat_id,
+                                file=uploaded_file,
+                                caption=caption,
+                                parse_mode="html",
+                                force_document=True,
+                                thumb=str(thumb_path) if thumb_path and thumb_path.exists() else None,
+                            )
+                        else:
+                            attrs = [
+                                DocumentAttributeVideo(
+                                    duration=probe.duration,
+                                    w=probe.width or 1280,
+                                    h=probe.height or 720,
+                                    supports_streaming=True,
+                                )
+                            ]
+                            await self.client.send_file(
+                                chat_id,
+                                file=uploaded_file,
+                                caption=caption,
+                                parse_mode="html",
+                                attributes=attrs,
+                                supports_streaming=True,
+                                thumb=str(thumb_path) if thumb_path and thumb_path.exists() else None,
+                                spoiler=bool(rec.get("use_spoiler", False)),
+                            )
+
+                    self.storage.record_download(user_id, local_meta.title, local_meta.url, quality, total_uploaded_bytes)
+                    await self._log_event(
+                        f"📥 <b>Download Complete</b>\n"
+                        f"👤 User: <code>{user_id}</code>\n"
+                        f"🎬 {escape(local_meta.title[:80])}\n"
+                        f"🎯 {escape(quality)} • 📦 {format_bytes(total_uploaded_bytes)}"
+                    )
+                    try:
+                        await status_msg.delete()
+                    except Exception:
+                        await self._safe_edit(status_msg, "✅ Upload complete!")
+
+            except asyncio.CancelledError:
+                await self._safe_edit(status_msg, "🛑 Download cancelled.")
+            except Exception as exc:
+                logger.exception("Job %s failed", job.job_id)
+                await self._safe_edit(status_msg, f"⚠️ {escape(friendly_error(exc))}")
+            finally:
+                self.state.remove_job(job.job_id)
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+        job.task = asyncio.create_task(_runner(), name=f"ph-job-{job.job_id}")
+
+    # --- Handler Registration ---
+
+    def register_handlers(self) -> None:
+        @self.client.on(events.NewMessage(pattern=r"^/start(?:\s|$)"))
+        async def cmd_start(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            await event.reply(
+                "🎬 <b>Pornhub DL Bot — 2 GB MTProto Downloader</b>\n"
+                "<blockquote>"
+                "Send any Pornhub video URL directly in chat to fetch metadata and download up to 2 GB via Telethon MTProto.\n\n"
+                "<b>Core Commands:</b>\n"
+                "• <code>/search &lt;query&gt;</code> — Search videos with paginated results\n"
+                "• <code>/video &lt;url&gt;</code> — Fetch video card &amp; quality picker\n"
+                "• <code>/audio &lt;url&gt;</code> — Extract MP3 audio\n"
+                "• <code>/clip &lt;start&gt; &lt;end&gt; &lt;url&gt;</code> — Trim &amp; download a clip\n"
+                "• <code>/rename &lt;name&gt; | &lt;url&gt;</code> — Custom output filename\n"
+                "• <code>/settings</code> — Quality, Auto-DL, Document, Spoiler, Remux\n"
+                "• <code>/favorites</code> • <code>/history</code> • <code>/queue</code> • <code>/profile</code> • <code>/cancel</code>"
+                "</blockquote>",
+                parse_mode="html",
+                buttons=[
+                    [Button.inline("⚙️ Settings", data=b"open:settings"), Button.inline("📊 Profile", data=b"open:profile")],
+                    [Button.inline("❤️ Favorites", data=b"open:favs"), Button.inline("🕘 History", data=b"open:hist")],
+                ],
+            )
+
+        @self.client.on(events.NewMessage(pattern=r"^/help(?:\s|$)"))
+        async def cmd_help(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            admin_block = (
+                "\n<b>Admin Commands:</b>\n"
+                "<code>/admin</code>, <code>/users</code>, <code>/user &lt;id&gt;</code>, "
+                "<code>/ban</code>, <code>/unban</code>, <code>/vip</code>, <code>/unvip</code>, "
+                "<code>/allow</code>, <code>/disallow</code>, <code>/maintenance [on|off]</code>, "
+                "<code>/pause [on|off]</code>, <code>/resetquota &lt;id|all&gt;</code>, "
+                "<code>/setforcesub &lt;@ch|off&gt;</code>, <code>/setlogchannel &lt;id|off&gt;</code>, "
+                "<code>/cancelall</code>, <code>/broadcast &lt;msg&gt;</code>, <code>/backup</code>, <code>/exportcsv</code>"
+                if self.storage.is_admin(event.sender_id)
+                else ""
+            )
+            await event.reply(
+                "📖 <b>Help &amp; Tools</b>\n"
+                "<blockquote>"
+                "• Paste any Pornhub URL to download.\n"
+                "• Use inline search in any chat: <code>@BotUsername query</code>\n"
+                "• <code>/setprefix &lt;text|clear&gt;</code> &amp; <code>/setsuffix &lt;text|clear&gt;</code> — Add filename prefix/suffix\n"
+                "• Reply to a photo with <code>/setthumb</code> (or <code>/clearthumb</code>) for custom video thumbnails\n"
+                "• Files larger than 2 GB are automatically split via FFmpeg."
+                f"{admin_block}"
+                "</blockquote>",
+                parse_mode="html",
+            )
+
+        @self.client.on(events.NewMessage(pattern=r"^/search(?:\s+(.+))?$", flags=re.DOTALL))
+        async def cmd_search(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            query = (event.pattern_match.group(1) or "").strip()
+            if not query:
+                await event.reply("Usage: <code>/search your query here</code>", parse_mode="html")
+                return
+            status = await event.reply(f"🔎 <i>Searching for</i> <b>{escape(query)}</b>…", parse_mode="html")
+            try:
+                hits = await self.ph.search(query, limit=self.cfg.max_fetch_results)
+            except Exception as exc:
+                await self._safe_edit(status, f"⚠️ {escape(friendly_error(exc))}")
+                return
+            if not hits:
+                await self._safe_edit(status, f"No results found for <b>{escape(query)}</b>.")
+                return
+            rec = self.storage.get_user(event.sender_id)
+            recent = [q for q in rec.get("recent_searches", []) if q != query]
+            recent.insert(0, query)
+            rec["recent_searches"] = recent[:10]
+            self.storage.save()
+            sid = self.state.put_search(query, hits)
+            txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)))
+            await self._safe_edit(status, txt, buttons=btns)
+
+        @self.client.on(events.NewMessage(pattern=r"^/video(?:\s+(.+))?$"))
+        async def cmd_video(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            url = extract_pornhub_url(event.pattern_match.group(1) or "")
+            if not url:
+                await event.reply("Usage: <code>/video https://www.pornhub.com/view_video.php?viewkey=...</code>", parse_mode="html")
+                return
+            await self._present_video_card(event, url)
+
+        @self.client.on(events.NewMessage(pattern=r"^/audio(?:\s+(.+))?$"))
+        async def cmd_audio(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            url = extract_pornhub_url(event.pattern_match.group(1) or "")
+            if not url:
+                await event.reply("Usage: <code>/audio &lt;pornhub_url&gt;</code>", parse_mode="html")
+                return
+            status = await event.reply("⏳ <i>Preparing audio extraction…</i>", parse_mode="html")
+            await self._enqueue_job(status, event.sender_id, event.chat_id, url, quality="worst", mode="audio")
+
+        @self.client.on(events.NewMessage(pattern=r"^/clip\s+(\S+)\s+(\S+)\s+(.+)$"))
+        async def cmd_clip(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            start_ts, end_ts, rest = event.pattern_match.group(1), event.pattern_match.group(2), event.pattern_match.group(3)
+            url = extract_pornhub_url(rest)
+            if not url or not is_valid_timestamp(start_ts) or not is_valid_timestamp(end_ts):
+                await event.reply("Usage: <code>/clip 00:01:00 00:02:30 &lt;pornhub_url&gt;</code>", parse_mode="html")
+                return
+            rec = self.storage.get_user(event.sender_id)
+            q = rec["default_quality"] if rec["default_quality"] != "ask" else "720p"
+            status = await event.reply("⏳ <i>Preparing clip download…</i>", parse_mode="html")
+            await self._enqueue_job(
+                status, event.sender_id, event.chat_id, url,
+                quality=q, mode="clip", clip_range=(start_ts, end_ts),
+            )
+
+        @self.client.on(events.NewMessage(pattern=r"^/rename\s+(.+?)\s*\|\s*(.+)$"))
+        async def cmd_rename(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            new_name = event.pattern_match.group(1).strip()
+            url = extract_pornhub_url(event.pattern_match.group(2))
+            if not url or not new_name:
+                await event.reply("Usage: <code>/rename My Title | &lt;pornhub_url&gt;</code>", parse_mode="html")
+                return
+            rec = self.storage.get_user(event.sender_id)
+            q = rec["default_quality"] if rec["default_quality"] != "ask" else "best"
+            status = await event.reply(f"⏳ <i>Downloading as</i> <code>{escape(new_name)}</code>…", parse_mode="html")
+            await self._enqueue_job(status, event.sender_id, event.chat_id, url, quality=q, custom_name=new_name)
+
+        @self.client.on(events.NewMessage(pattern=r"^/setprefix(?:\s+(.+))?$"))
+        async def cmd_setprefix(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            val = (event.pattern_match.group(1) or "").strip()
+            rec = self.storage.get_user(event.sender_id)
+            rec["prefix"] = "" if val.lower() in {"", "clear", "none"} else val[:32]
+            self.storage.save()
+            await event.reply(f"✅ Filename prefix set to: <code>{escape(rec['prefix'] or '(none)')}</code>", parse_mode="html")
+
+        @self.client.on(events.NewMessage(pattern=r"^/setsuffix(?:\s+(.+))?$"))
+        async def cmd_setsuffix(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            val = (event.pattern_match.group(1) or "").strip()
+            rec = self.storage.get_user(event.sender_id)
+            rec["suffix"] = "" if val.lower() in {"", "clear", "none"} else val[:32]
+            self.storage.save()
+            await event.reply(f"✅ Filename suffix set to: <code>{escape(rec['suffix'] or '(none)')}</code>", parse_mode="html")
+
+        @self.client.on(events.NewMessage(pattern=r"^/setthumb(?:\s|$)"))
+        async def cmd_setthumb(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            reply = await event.get_reply_message()
+            if not reply or not reply.photo:
+                await event.reply("Reply to a photo with <code>/setthumb</code> to set your custom thumbnail.", parse_mode="html")
+                return
+            raw = await reply.download_media(bytes)
+            dest = self.cfg.custom_thumbs_dir / f"{event.sender_id}.jpg"
+            if raw and normalize_thumbnail_jpeg(raw, dest):
+                await event.reply("✅ Custom thumbnail saved (≤320×320 JPEG).")
+            else:
+                await event.reply("⚠️ Could not process that image.")
+
+        @self.client.on(events.NewMessage(pattern=r"^/clearthumb(?:\s|$)"))
+        async def cmd_clearthumb(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            dest = self.cfg.custom_thumbs_dir / f"{event.sender_id}.jpg"
+            if dest.exists():
+                dest.unlink()
+            await event.reply("✅ Custom thumbnail cleared.")
+
+        @self.client.on(events.NewMessage(pattern=r"^/settings(?:\s|$)"))
+        async def cmd_settings(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            rec = self.storage.get_user(event.sender_id)
+            txt, btns = self._settings_text_and_buttons(rec)
+            await event.reply(txt, parse_mode="html", buttons=btns)
+
+        @self.client.on(events.NewMessage(pattern=r"^/favorites(?:\s|$)"))
+        async def cmd_favorites(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            rec = self.storage.get_user(event.sender_id)
+            favs = rec.get("favorites", [])
+            if not favs:
+                await event.reply("❤️ You have no saved favorites yet.")
+                return
+            lines = ["❤️ <b>Your Favorites</b>\n<blockquote>"]
+            for idx, item in enumerate(favs[:15], start=1):
+                lines.append(f"<b>{idx}.</b> <a href=\"{escape(item['url'], quote=True)}\">{escape(item['title'][:65])}</a>")
+            lines.append("</blockquote>")
+            await event.reply("\n".join(lines), parse_mode="html", link_preview=False)
+
+        @self.client.on(events.NewMessage(pattern=r"^/history(?:\s|$)"))
+        async def cmd_history(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            rec = self.storage.get_user(event.sender_id)
+            hist = rec.get("history", [])
+            if not hist:
+                await event.reply("🕘 No download history yet.")
+                return
+            lines = ["🕘 <b>Recent Downloads</b>\n<blockquote>"]
+            for idx, item in enumerate(hist[:12], start=1):
+                lines.append(
+                    f"<b>{idx}.</b> <a href=\"{escape(item['url'], quote=True)}\">{escape(item['title'][:60])}</a> "
+                    f"(<code>{escape(item.get('quality', ''))}</code> • {escape(item.get('at', ''))})"
+                )
+            lines.append("</blockquote>")
+            await event.reply("\n".join(lines), parse_mode="html", link_preview=False)
+
+        @self.client.on(events.NewMessage(pattern=r"^/queue(?:\s|$)"))
+        async def cmd_queue(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            jobs = list(self.state.jobs.values())
+            if not jobs:
+                await event.reply("📭 Download queue is empty.")
+                return
+            lines = [f"📋 <b>Active Queue ({len(jobs)}/{self.cfg.max_queue_size})</b>\n<blockquote>"]
+            for j in jobs[:15]:
+                lines.append(f"• <code>{j.job_id}</code> [{escape(j.quality)}] — {escape(j.title[:55])}")
+            lines.append("</blockquote>")
+            await event.reply("\n".join(lines), parse_mode="html")
+
+        @self.client.on(events.NewMessage(pattern=r"^/(?:profile|stats)(?:\s|$)"))
+        async def cmd_profile(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            rec = self.storage.get_user(event.sender_id)
+            role = "Admin" if self.storage.is_admin(event.sender_id) else ("VIP" if self.storage.is_vip(event.sender_id) else "Standard")
+            quota = "Unlimited" if self.storage.is_vip(event.sender_id) or self.cfg.daily_download_limit == 0 else f"{rec['downloads_today']}/{self.cfg.daily_download_limit}"
+            stats = self.storage.data["stats"]
+            await event.reply(
+                "📊 <b>Profile &amp; Bot Stats</b>\n"
+                "<blockquote>"
+                f"🆔 <b>User ID:</b> <code>{event.sender_id}</code> ({role})\n"
+                f"📅 <b>Today's Quota:</b> {quota}\n"
+                f"⬇️ <b>Your Total Downloads:</b> {rec['downloads_total']}\n"
+                f"🌐 <b>Global Downloads:</b> {stats['total_downloads']} ({format_bytes(stats['total_bytes'])})\n"
+                f"💾 <b>Storage Backend:</b> <code>{self.storage.mode}</code>"
+                "</blockquote>",
+                parse_mode="html",
+            )
+
+        @self.client.on(events.NewMessage(pattern=r"^/cancel(?:\s|$)"))
+        async def cmd_cancel(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            n = self.state.cancel_user_jobs(event.sender_id)
+            await event.reply(f"🛑 Cancelled {n} active download(s)." if n else "You have no active downloads.")
+
+        # --- Admin Suite ---
+
+        def _admin_only(uid: int) -> bool:
+            return self.storage.is_admin(uid)
+
+        @self.client.on(events.NewMessage(pattern=r"^/admin(?:\s|$)"))
+        async def cmd_admin(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            st = self.storage.data["settings"]
+            await event.reply(
+                "🛡 <b>Admin Console</b>\n"
+                "<blockquote>"
+                f"👥 <b>Users:</b> {len(self.storage.data['users'])} • "
+                f"⭐ <b>VIP:</b> {len(self.storage.data['vip'])} • "
+                f"🚫 <b>Banned:</b> {len(self.storage.data['banned'])}\n"
+                f"📋 <b>Active Jobs:</b> {len(self.state.jobs)}/{self.cfg.max_concurrent_downloads}\n"
+                f"🛠 <b>Maintenance:</b> {'ON' if st['maintenance'] else 'OFF'} • "
+                f"⏸ <b>Paused:</b> {'ON' if st['paused'] else 'OFF'}\n"
+                f"📢 <b>Force-Sub:</b> <code>{escape(st['force_sub_channel'] or 'off')}</code>\n"
+                f"🪵 <b>Log Channel:</b> <code>{st['log_channel_id'] or 'off'}</code>"
+                "</blockquote>",
+                parse_mode="html",
+            )
+
+        @self.client.on(events.NewMessage(pattern=r"^/users(?:\s|$)"))
+        async def cmd_users(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            users = list(self.storage.data["users"].values())[:25]
+            lines = [f"👥 <b>Users ({len(self.storage.data['users'])})</b>\n<blockquote>"]
+            for u in users:
+                uname = f"@{u['username']}" if u.get("username") else u.get("full_name", "")
+                lines.append(f"• <code>{u['user_id']}</code> {escape(uname)} — {u.get('downloads_total', 0)} DLs")
+            lines.append("</blockquote>")
+            await event.reply("\n".join(lines), parse_mode="html")
+
+        @self.client.on(events.NewMessage(pattern=r"^/user\s+(\d+)$"))
+        async def cmd_user_info(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            uid = int(event.pattern_match.group(1))
+            rec = self.storage.data["users"].get(str(uid))
+            if not rec:
+                await event.reply("User not found.")
+                return
+            await event.reply(
+                f"👤 <b>User <code>{uid}</code></b>\n"
+                f"<blockquote>Name: {escape(rec.get('full_name', ''))} (@{escape(rec.get('username', ''))})\n"
+                f"VIP: {uid in self.storage.data['vip']} • Banned: {uid in self.storage.data['banned']}\n"
+                f"Downloads: {rec.get('downloads_today', 0)} today / {rec.get('downloads_total', 0)} total</blockquote>",
+                parse_mode="html",
+            )
+
+        @self.client.on(events.NewMessage(pattern=r"^/(ban|unban|vip|unvip|allow|disallow)\s+(\d+)$"))
+        async def cmd_user_flags(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            action = event.pattern_match.group(1)
+            uid = int(event.pattern_match.group(2))
+            mapping = {
+                "ban": ("banned", True),
+                "unban": ("banned", False),
+                "vip": ("vip", True),
+                "unvip": ("vip", False),
+                "allow": ("allowed", True),
+                "disallow": ("allowed", False),
+            }
+            bucket, add = mapping[action]
+            items = set(self.storage.data[bucket])
+            if add:
+                items.add(uid)
+            else:
+                items.discard(uid)
+            self.storage.data[bucket] = sorted(items)
+            self.storage.save()
+            await event.reply(f"✅ Updated <b>{action}</b> for <code>{uid}</code>.", parse_mode="html")
+
+        @self.client.on(events.NewMessage(pattern=r"^/(maintenance|pause)(?:\s+(on|off))?$"))
+        async def cmd_toggle_mode(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            key = "maintenance" if event.pattern_match.group(1) == "maintenance" else "paused"
+            arg = (event.pattern_match.group(2) or "").lower()
+            cur = bool(self.storage.data["settings"].get(key, False))
+            new_val = not cur if not arg else (arg == "on")
+            self.storage.data["settings"][key] = new_val
+            self.storage.save()
+            await event.reply(f"✅ <b>{key}</b> set to <code>{'ON' if new_val else 'OFF'}</code>.", parse_mode="html")
+
+        @self.client.on(events.NewMessage(pattern=r"^/resetquota\s+(\S+)$"))
+        async def cmd_resetquota(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            target = event.pattern_match.group(1).lower()
+            if target == "all":
+                for rec in self.storage.data["users"].values():
+                    rec["downloads_today"] = 0
+                self.storage.save()
+                await event.reply("✅ Reset daily quota for all users.")
+            elif target.isdigit() and target in self.storage.data["users"]:
+                self.storage.data["users"][target]["downloads_today"] = 0
+                self.storage.save()
+                await event.reply(f"✅ Reset daily quota for <code>{target}</code>.", parse_mode="html")
+            else:
+                await event.reply("User ID not found.")
+
+        @self.client.on(events.NewMessage(pattern=r"^/setforcesub\s+(.+)$"))
+        async def cmd_setforcesub(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            val = event.pattern_match.group(1).strip()
+            self.storage.data["settings"]["force_sub_channel"] = "" if val.lower() == "off" else val
+            self.storage.save()
+            await event.reply(f"✅ Force-sub channel set to: <code>{escape(self.storage.data['settings']['force_sub_channel'] or 'off')}</code>", parse_mode="html")
+
+        @self.client.on(events.NewMessage(pattern=r"^/setlogchannel\s+(\S+)$"))
+        async def cmd_setlogchannel(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            val = event.pattern_match.group(1).strip()
+            if val.lower() == "off":
+                self.storage.data["settings"]["log_channel_id"] = None
+            elif val.lstrip("-").isdigit():
+                self.storage.data["settings"]["log_channel_id"] = int(val)
+            else:
+                await event.reply("Provide a numeric channel ID or <code>off</code>.", parse_mode="html")
+                return
+            self.storage.save()
+            await event.reply(f"✅ Log channel set to: <code>{self.storage.data['settings']['log_channel_id'] or 'off'}</code>", parse_mode="html")
+
+        @self.client.on(events.NewMessage(pattern=r"^/cancelall(?:\s|$)"))
+        async def cmd_cancelall(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            n = self.state.cancel_all()
+            await event.reply(f"🛑 Cancelled {n} active job(s).")
+
+        @self.client.on(events.NewMessage(pattern=r"^/broadcast\s+(.+)$", flags=re.DOTALL))
+        async def cmd_broadcast(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            body = event.pattern_match.group(1).strip()
+            sent = failed = 0
+            for uid_str in list(self.storage.data["users"].keys()):
+                try:
+                    await self.client.send_message(int(uid_str), body, parse_mode="html")
+                    sent += 1
+                    await asyncio.sleep(0.05)
+                except Exception:
+                    failed += 1
+            await event.reply(f"📣 Broadcast complete: <b>{sent}</b> sent, <b>{failed}</b> failed.", parse_mode="html")
+
+        @self.client.on(events.NewMessage(pattern=r"^/backup(?:\s|$)"))
+        async def cmd_backup(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            raw = json.dumps(self.storage.data, ensure_ascii=False, indent=2).encode("utf-8")
+            bio = io.BytesIO(raw)
+            bio.name = f"pornhub_bot_backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.json"
+            await self.client.send_file(event.chat_id, bio, caption="💾 JSON state backup")
+
+        @self.client.on(events.NewMessage(pattern=r"^/exportcsv(?:\s|$)"))
+        async def cmd_exportcsv(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            bio = io.BytesIO(self.storage.export_users_csv())
+            bio.name = f"pornhub_bot_users_{datetime.now(timezone.utc).strftime('%Y%m%d')}.csv"
+            await self.client.send_file(event.chat_id, bio, caption="📊 Users CSV export")
+
+        # --- Direct URL Handler ---
+
+        @self.client.on(events.NewMessage(func=lambda e: bool(e.raw_text) and not e.raw_text.startswith("/")))
+        async def on_url_message(event: events.NewMessage.Event) -> None:
+            url = extract_pornhub_url(event.raw_text or "")
+            if not url:
+                return
+            if not await self._check_access(event, is_command=False):
+                return
+            await self._present_video_card(event, url)
+
+        # --- Inline Query (@bot <query>) ---
+
+        @self.client.on(events.InlineQuery)
+        async def on_inline_query(event: events.InlineQuery.Event) -> None:
+            query = (event.text or "").strip()
+            if len(query) < 2:
+                return
+            try:
+                hits = await self.ph.search(query, limit=10)
+            except Exception:
+                return
+            results = []
+            for hit in hits:
+                results.append(
+                    event.builder.article(
+                        title=hit.title[:80],
+                        description=f"⏱ {hit.duration} • 👁 {hit.views}".strip(" •"),
+                        text=hit.url,
+                    )
+                )
+            await event.answer(results, cache_time=60)
+
+        # --- Callback Queries ---
+
+        @self.client.on(events.CallbackQuery)
+        async def on_callback(event: events.CallbackQuery.Event) -> None:
+            data = event.data.decode("utf-8", errors="ignore")
+            if data == "close":
+                await event.answer()
+                try:
+                    await event.delete()
+                except Exception:
+                    pass
+                return
+
+            if not await self._check_access(event, is_command=False):
+                return
+
+            if data.startswith("open:"):
+                section = data.split(":", 1)[1]
+                await event.answer()
+                rec = self.storage.get_user(event.sender_id)
+                if section == "settings":
+                    txt, btns = self._settings_text_and_buttons(rec)
+                    await event.edit(txt, parse_mode="html", buttons=btns)
+                elif section == "profile":
+                    role = "Admin" if self.storage.is_admin(event.sender_id) else ("VIP" if self.storage.is_vip(event.sender_id) else "Standard")
+                    await event.edit(
+                        f"📊 <b>Profile</b>\n<blockquote>🆔 <code>{event.sender_id}</code> ({role})\n"
+                        f"⬇️ Downloads: {rec['downloads_today']} today / {rec['downloads_total']} total</blockquote>",
+                        parse_mode="html",
+                        buttons=[[Button.inline("✖ Close", data=b"close")]],
+                    )
+                elif section == "favs":
+                    favs = rec.get("favorites", [])
+                    body = "\n".join(f"• <a href=\"{escape(f['url'], quote=True)}\">{escape(f['title'][:60])}</a>" for f in favs[:10]) or "No favorites yet."
+                    await event.edit(f"❤️ <b>Favorites</b>\n<blockquote>{body}</blockquote>", parse_mode="html", link_preview=False, buttons=[[Button.inline("✖ Close", data=b"close")]])
+                elif section == "hist":
+                    hist = rec.get("history", [])
+                    body = "\n".join(f"• {escape(h['title'][:55])} (<code>{escape(h.get('quality', ''))}</code>)" for h in hist[:10]) or "No history yet."
+                    await event.edit(f"🕘 <b>History</b>\n<blockquote>{body}</blockquote>", parse_mode="html", buttons=[[Button.inline("✖ Close", data=b"close")]])
+                return
+
+            if data.startswith("sp:"):
+                _, sid, page_s = data.split(":", 2)
+                rec = self.storage.get_user(event.sender_id)
+                txt, btns = self._search_page_view(sid, int(page_s), int(rec.get("page_size", self.cfg.page_size)))
+                await event.answer()
+                await self._safe_edit(await event.get_message(), txt, buttons=btns)
+                return
+
+            if data.startswith("pick:"):
+                tok = data.split(":", 1)[1]
+                url = self.state.get_url(tok)
+                if not url:
+                    await event.answer("Link expired. Search again.", alert=True)
+                    return
+                await event.answer("Loading video…")
+                await self._present_video_card(event, url)
+                return
+
+            if data.startswith("dl:"):
+                _, tok, quality = data.split(":", 2)
+                url = self.state.get_url(tok)
+                if not url:
+                    await event.answer("Link expired. Send the URL again.", alert=True)
+                    return
+                await event.answer(f"Queued {quality} download…")
+                status = await event.respond(f"⏳ <i>Preparing</i> <code>{escape(quality)}</code> <i>download…</i>", parse_mode="html")
+                await self._enqueue_job(status, event.sender_id, event.chat_id, url, quality=quality)
+                return
+
+            if data.startswith("aud:"):
+                tok = data.split(":", 1)[1]
+                url = self.state.get_url(tok)
+                if not url:
+                    await event.answer("Link expired. Send the URL again.", alert=True)
+                    return
+                await event.answer("Queued MP3 extraction…")
+                status = await event.respond("⏳ <i>Preparing MP3 audio extraction…</i>", parse_mode="html")
+                await self._enqueue_job(status, event.sender_id, event.chat_id, url, quality="worst", mode="audio")
+                return
+
+            if data.startswith("fav:"):
+                tok = data.split(":", 1)[1]
+                url = self.state.get_url(tok)
+                if not url:
+                    await event.answer("Link expired.", alert=True)
+                    return
+                rec = self.storage.get_user(event.sender_id)
+                favs = list(rec.get("favorites", []))
+                existing = [f for f in favs if f.get("url") == url]
+                if existing:
+                    favs = [f for f in favs if f.get("url") != url]
+                    rec["favorites"] = favs
+                    self.storage.save()
+                    await event.answer("Removed from favorites.")
+                else:
+                    cached = self.ph.cache.get(url)
+                    favs.insert(0, {"url": url, "title": cached.title if cached else url})
+                    rec["favorites"] = favs[:30]
+                    self.storage.save()
+                    await event.answer("Saved to favorites ❤️")
+                return
+
+            if data.startswith("cancel:"):
+                job_id = data.split(":", 1)[1]
+                job = self.state.jobs.get(job_id)
+                if not job:
+                    await event.answer("Job already finished.", alert=True)
+                    return
+                if job.user_id != event.sender_id and not self.storage.is_admin(event.sender_id):
+                    await event.answer("Only the requester or an admin can cancel this.", alert=True)
+                    return
+                self.state.cancel_job(job_id)
+                await event.answer("Cancellation requested.")
+                return
+
+            if data.startswith("set:"):
+                rec = self.storage.get_user(event.sender_id)
+                parts = data.split(":")
+                if parts[1] == "q" and len(parts) == 3:
+                    rec["default_quality"] = parts[2]
+                elif parts[1] == "auto":
+                    rec["auto_download"] = not rec.get("auto_download", False)
+                elif parts[1] == "doc":
+                    rec["send_as_document"] = not rec.get("send_as_document", False)
+                elif parts[1] == "spoiler":
+                    rec["use_spoiler"] = not rec.get("use_spoiler", False)
+                elif parts[1] == "thumb":
+                    rec["attach_thumbnail"] = not rec.get("attach_thumbnail", True)
+                elif parts[1] == "remux":
+                    rec["remux_mp4"] = not rec.get("remux_mp4", True)
+                elif parts[1] == "page":
+                    cycle = [5, 8, 10]
+                    cur = int(rec.get("page_size", 5))
+                    rec["page_size"] = cycle[(cycle.index(cur) + 1) % len(cycle)] if cur in cycle else 5
+                self.storage.save()
+                await event.answer("Settings updated.")
+                txt, btns = self._settings_text_and_buttons(rec)
+                await self._safe_edit(await event.get_message(), txt, buttons=btns)
+
+    async def run(self) -> None:
+        self.register_handlers()
+        health_srv = await start_health_server(self.cfg.health_port)
+        await self.client.start(bot_token=self.cfg.bot_token)
+        me = await self.client.get_me()
+        logger.info("Bot started as @%s (storage=%s, upload_workers=%d)", me.username, self.storage.mode, self.cfg.upload_workers)
+        try:
+            await self.client.run_until_disconnected()
+        finally:
+            self.state.cancel_all()
+            close_fn = getattr(self.ph._client, "close", None) or getattr(self.ph._client, "aclose", None)
+            if callable(close_fn):
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    await res
+            if health_srv:
+                health_srv.close()
+                await health_srv.wait_closed()
+
+
+def main() -> None:
+    cfg = Config.from_env()
+    app = PornhubBotApp(cfg)
+    asyncio.run(app.run())
+
+
+if __name__ == "__main__":
+    main()

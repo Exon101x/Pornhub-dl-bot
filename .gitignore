@@ -1,0 +1,34 @@
+# Environment & Telegram sessions
+.env
+*.session
+*.session-journal
+
+# Runtime data & downloads
+data/
+downloads/
+user_thumbs/
+bot_data.json
+bot_data.db
+bot_data.db-wal
+bot_data.db-shm
+*.mp4
+*.ts
+*.mkv
+*.webm
+*.mp3
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
