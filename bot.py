@@ -67,9 +67,10 @@ except ImportError:
     BotDetection = NetworkError = NotFound = ProxyError = RegionBlocked = VideoUnavailable = Exception  # type: ignore
 
 try:
-    from base_api.modules.errors import AccessDeniedError  # type: ignore
+    from base_api.modules.errors import AccessDeniedError, MediaLoadError  # type: ignore
 except ImportError:
     AccessDeniedError = type("AccessDeniedError", (Exception,), {})
+    MediaLoadError = type("MediaLoadError", (Exception,), {})
 
 if hasattr(sys.stdout, "reconfigure"):
     try:
@@ -251,6 +252,7 @@ def _default_data() -> dict[str, Any]:
             "log_channel_id": None,
             "proxy_url": "",
             "proxy_list_url": "",
+            "auto_rotate_proxy": True,
         },
         "stats": {
             "total_downloads": 0,
@@ -1099,6 +1101,14 @@ def friendly_error(exc: Exception) -> str:
         return "This video is unavailable, private, or removed."
     if isinstance(exc, RegionBlocked):
         return "This video is region-blocked for the server. Configure PROXY_URL in .env."
+    if isinstance(exc, MediaLoadError):
+        msg = str(exc)
+        if "403" in msg:
+            return (
+                "HTTP 403 Access Denied while loading video stream. "
+                "Rotate to a clean proxy (/proxy) or connect Proton/WireGuard VPN (/vpn)."
+            )
+        return f"Failed to load video stream: {msg}"
     if isinstance(exc, AccessDeniedError):
         return (
             "HTTP 403 Access Denied from Pornhub. Cloud/datacenter IPs (like Kaggle/Colab/VPS) "
@@ -1141,6 +1151,7 @@ class RuntimeState:
         self.user_jobs: dict[int, set[str]] = {}
         self.cmd_cooldowns: dict[int, float] = {}
         self.dl_cooldowns: dict[int, float] = {}
+        self.awaiting_input: dict[int, str] = {}
 
     def put_url(self, url: str) -> str:
         if len(self.tokens) > 800:
@@ -1322,7 +1333,7 @@ class ProxyPoolManager:
                             proxy=proxy_url,
                             timeout=probe_timeout,
                         ) as r:
-                            if r.status == 200:
+                            if r.status in {200, 301, 302}:
                                 verified.append((time.monotonic() - t0, proxy_url))
                     except Exception:
                         pass
@@ -1344,6 +1355,15 @@ class ProxyPoolManager:
             return None
         self._idx = (self._idx + 1) % len(self.working)
         return self.working[self._idx]
+
+    async def fetch_and_test_pornhub(self, list_url: str) -> list[str]:
+        """Fetch proxy list and verify which proxies are NOT 403-blocked by Pornhub."""
+        return await self.fetch_and_test(
+            list_url,
+            max_probe=20,
+            timeout_sec=5.0,
+            test_url="https://www.pornhub.com/",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1785,7 +1805,11 @@ class PornhubBotApp:
             Button.inline("🎵 MP3 Audio", data=f"aud:{tok}".encode()),
             Button.inline("💔 Unfavorite" if is_fav else "❤️ Favorite", data=f"fav:{tok}".encode()),
         ])
-        rows.append([Button.inline("✖ Close", data=b"close")])
+        rows.append([
+            Button.inline("⬅️ Home", data=b"nav:home"),
+            Button.inline("🔎 Discover", data=b"nav:discover"),
+            Button.inline("✖ Close", data=b"close"),
+        ])
         return rows
 
     def _home_view(self, user_id: int) -> tuple[str, list[list[Any]]]:
@@ -1887,28 +1911,31 @@ class PornhubBotApp:
 
     def _proxy_view(self) -> tuple[str, list[list[Any]]]:
         active = mask_proxy_url(self.cfg.proxy_url)
+        auto_rot = bool(self.storage.data["settings"].get("auto_rotate_proxy", True))
         list_url = self.storage.data["settings"].get("proxy_list_url", "").strip() or (self.cfg.proxy_list_url or "")
         text = (
             "🔀 <b>Proxy Manager (Admin)</b>\n"
             "<blockquote>"
             f"📡 <b>Active Proxy:</b> <code>{escape(active)}</code>\n"
             f"📋 <b>Tested Pool:</b> {len(self.proxy_pool.working)} working proxy(s)\n"
-            f"🔗 <b>List URL:</b> <code>{escape(list_url[:60] + ('…' if len(list_url) > 60 else '') if list_url else 'Not set')}</code>\n\n"
-            "<b>Commands:</b>\n"
-            "• <code>/setproxy http://ip:port</code> (or <code>off</code>)\n"
-            "• <code>/loadproxies &lt;proxy_list_url&gt;</code> — Fetch &amp; test ProxyScrape list"
+            f"🔁 <b>Auto-Rotate on 403:</b> {'ON' if auto_rot else 'OFF'}\n"
+            f"🔗 <b>List URL:</b> <code>{escape(list_url[:55] + ('…' if len(list_url) > 55 else '') if list_url else 'Not set')}</code>"
             "</blockquote>"
         )
         buttons = [
             [
-                Button.inline("🔄 Fetch & Test List", data=b"px:fetch"),
+                Button.inline("🔄 Fetch & Test (PH)", data=b"px:fetch"),
                 Button.inline("⏭ Next Proxy", data=b"px:next"),
             ],
             [
-                Button.inline("❌ Disable Proxy", data=b"px:off"),
-                Button.inline("🔄 Refresh", data=b"nav:proxy"),
+                Button.inline("➕ Set Proxy", data=b"px:prompt_set"),
+                Button.inline("🔗 Set List URL", data=b"px:prompt_list"),
             ],
-            [Button.inline("⬅️ Admin", data=b"nav:admin"), Button.inline("✖ Close", data=b"close")],
+            [
+                Button.inline(f"🔁 Auto-Rotate: {'ON' if auto_rot else 'OFF'}", data=b"px:autorotate"),
+                Button.inline("❌ Disable", data=b"px:off"),
+            ],
+            [Button.inline("⬅️ Back", data=b"nav:admin"), Button.inline("🏠 Home", data=b"nav:home"), Button.inline("✖ Close", data=b"close")],
         ]
         return text, buttons
 
@@ -1938,8 +1965,9 @@ class PornhubBotApp:
         )
         buttons = [
             [toggle_btn, Button.inline("🌍 Check IP", data=b"vpn:ip")],
+            [Button.inline("📤 Upload .conf / .ovpn", data=b"vpn:prompt_upload"), Button.inline("🔑 Set OpenVPN Auth", data=b"vpn:prompt_auth")],
             [Button.inline("🔄 Refresh", data=b"nav:vpn"), Button.inline("🗑 Clear Config", data=b"vpn:clear")],
-            [Button.inline("⬅️ Admin", data=b"nav:admin"), Button.inline("✖ Close", data=b"close")],
+            [Button.inline("⬅️ Back", data=b"nav:admin"), Button.inline("🏠 Home", data=b"nav:home"), Button.inline("✖ Close", data=b"close")],
         ]
         return text, buttons
 
@@ -2012,10 +2040,48 @@ class PornhubBotApp:
             nav.append(Button.inline("Next ▶", data=f"sp:{sid}:{page + 1}".encode()))
         if nav:
             buttons.append(nav)
-        buttons.append([Button.inline("✖ Close", data=b"close")])
+        buttons.append([Button.inline("⬅️ Discover", data=b"nav:discover"), Button.inline("🏠 Home", data=b"nav:home"), Button.inline("✖ Close", data=b"close")])
         return "\n".join(lines), buttons
 
     # --- Core Download & Upload Pipeline ---
+
+    async def _with_proxy_retry(
+        self,
+        coro_factory: Callable[[], Any],
+        stop_event: threading.Event | None = None,
+    ) -> Any:
+        """Execute a Pornhub API operation and auto-rotate proxy on 403/ProxyError if enabled."""
+        try:
+            return await coro_factory()
+        except Exception as exc:
+            if stop_event and stop_event.is_set():
+                raise
+            is_block = isinstance(exc, (AccessDeniedError, MediaLoadError, BotDetection, ProxyError)) or "403" in str(exc)
+            auto_rot = bool(self.storage.data["settings"].get("auto_rotate_proxy", True))
+            if not is_block or not auto_rot:
+                raise
+
+            # If pool is empty, try fetching from PROXY_LIST_URL once
+            list_url = self.storage.data["settings"].get("proxy_list_url", "").strip() or (self.cfg.proxy_list_url or "")
+            if not self.proxy_pool.working and list_url:
+                try:
+                    await self.proxy_pool.fetch_and_test_pornhub(list_url)
+                except Exception:
+                    pass
+
+            for _ in range(2):
+                nxt = self.proxy_pool.next_proxy()
+                if not nxt:
+                    break
+                logger.info("Auto-rotating Pornhub proxy after 403/block -> %s", mask_proxy_url(nxt))
+                self.storage.data["settings"]["proxy_url"] = nxt
+                self.storage.save()
+                self.ph.set_proxy(nxt)
+                try:
+                    return await coro_factory()
+                except Exception as retry_exc:
+                    exc = retry_exc
+            raise exc
 
     async def _present_video_card(self, event: Any, url: str) -> None:
         user_id = event.sender_id
@@ -2026,7 +2092,7 @@ class PornhubBotApp:
             else await event.reply("🔍 <i>Fetching video metadata…</i>", parse_mode="html")
         )
         try:
-            meta = await self.ph.get_metadata(url)
+            meta = await self._with_proxy_retry(lambda: self.ph.get_metadata(url, use_cache=False))
         except Exception as exc:
             await self._safe_edit(status, f"⚠️ {escape(friendly_error(exc))}")
             return
@@ -2182,15 +2248,19 @@ class PornhubBotApp:
                             self._safe_edit(status_msg, txt, buttons=cancel_btn), loop
                         )
 
-                    media_path = await self.ph.download(
-                        video=local_meta.raw_video,
-                        output_dir=work_dir,
-                        quality=quality,
-                        remux=bool(rec.get("remux_mp4", True)),
-                        stop_event=job.stop_event,
-                        callback=_dl_cb,
-                        thumbnail_bytes=thumb_bytes,
-                    )
+                    async def _do_dl() -> Path:
+                        fresh_meta = await self.ph.get_metadata(local_meta.url, use_cache=False)
+                        return await self.ph.download(
+                            video=fresh_meta.raw_video,
+                            output_dir=work_dir,
+                            quality=quality,
+                            remux=bool(rec.get("remux_mp4", True)),
+                            stop_event=job.stop_event,
+                            callback=_dl_cb,
+                            thumbnail_bytes=thumb_bytes,
+                        )
+
+                    media_path = await self._with_proxy_retry(_do_dl, stop_event=job.stop_event)
 
                     # Optional post-processing (audio / clip / rename)
                     stem = sanitize_filename(
@@ -2899,8 +2969,76 @@ class PornhubBotApp:
 
         # --- Direct URL Handler ---
 
-        @self.client.on(events.NewMessage(func=lambda e: bool(e.raw_text) and not e.raw_text.startswith("/")))
-        async def on_url_message(event: events.NewMessage.Event) -> None:
+        @self.client.on(events.NewMessage(func=lambda e: not (e.raw_text or "").startswith("/")))
+        async def on_url_or_admin_input(event: events.NewMessage.Event) -> None:
+            uid = event.sender_id
+            pending = self.state.awaiting_input.get(uid) if uid else None
+            if pending and self.storage.is_admin(uid):
+                self.state.awaiting_input.pop(uid, None)
+                if pending == "vpn_config":
+                    if event.document:
+                        fname = event.file.name if event.file and event.file.name else "vpn.conf"
+                        raw = await event.download_media(bytes)
+                    else:
+                        txt_body = (event.raw_text or "").strip()
+                        fname = "vpn.conf" if "[interface]" in txt_body.lower() else "vpn.ovpn"
+                        raw = txt_body.encode("utf-8")
+                    if not raw:
+                        await event.reply("⚠️ Empty VPN configuration.")
+                        return
+                    try:
+                        kind, _ = self.vpn.save_config(fname, raw)
+                    except Exception as exc:
+                        await event.reply(f"⚠️ {escape(str(exc))}", parse_mode="html")
+                        return
+                    txt, btns = self._vpn_view()
+                    await event.reply(f"✅ Saved VPN ({kind}) config: <code>{escape(fname)}</code>\n\n" + txt, parse_mode="html", buttons=btns)
+                    return
+
+                if pending == "vpn_auth":
+                    parts = (event.raw_text or "").strip().split(maxsplit=1)
+                    try:
+                        await event.delete()
+                    except Exception:
+                        pass
+                    if len(parts) != 2:
+                        await event.respond("⚠️ Send <code>username password</code> separated by a space.", parse_mode="html")
+                        return
+                    self.vpn.save_auth(parts[0], parts[1])
+                    txt, btns = self._vpn_view()
+                    await event.respond("✅ OpenVPN credentials saved (message deleted).\n\n" + txt, parse_mode="html", buttons=btns)
+                    return
+
+                if pending == "px_set":
+                    val = (event.raw_text or "").strip()
+                    if val.lower() in {"off", "none", "clear"}:
+                        self.storage.data["settings"]["proxy_url"] = ""
+                        self.storage.save()
+                        self.ph.set_proxy(None)
+                        txt, btns = self._proxy_view()
+                        await event.reply("✅ Proxy disabled.\n\n" + txt, parse_mode="html", buttons=btns)
+                        return
+                    if not PROXY_LINE_RE.match(val):
+                        await event.reply("⚠️ Invalid proxy format. Use <code>http://ip:port</code> or <code>socks5://user:pass@host:port</code>.", parse_mode="html")
+                        return
+                    self.storage.data["settings"]["proxy_url"] = val
+                    self.storage.save()
+                    self.ph.set_proxy(val)
+                    txt, btns = self._proxy_view()
+                    await event.reply(f"✅ Active proxy set to <code>{escape(mask_proxy_url(val))}</code>.\n\n" + txt, parse_mode="html", buttons=btns)
+                    return
+
+                if pending == "px_list":
+                    val = (event.raw_text or "").strip()
+                    if not val.startswith(("http://", "https://")):
+                        await event.reply("⚠️ Please send a valid HTTP/HTTPS proxy list URL.")
+                        return
+                    self.storage.data["settings"]["proxy_list_url"] = val
+                    self.storage.save()
+                    txt, btns = self._proxy_view()
+                    await event.reply("✅ Proxy list URL updated.\n\n" + txt, parse_mode="html", buttons=btns)
+                    return
+
             url = extract_pornhub_url(event.raw_text or "")
             if not url:
                 return
@@ -3025,7 +3163,7 @@ class PornhubBotApp:
                     await event.answer("Fetching & testing proxies…")
                     await self._safe_edit(msg, "🔄 <i>Fetching and testing proxies…</i>")
                     try:
-                        working = await self.proxy_pool.fetch_and_test(list_url)
+                        working = await self.proxy_pool.fetch_and_test_pornhub(list_url)
                     except Exception as exc:
                         txt, btns = self._proxy_view()
                         await self._safe_edit(msg, f"⚠️ {escape(str(exc))}\n\n" + txt, buttons=btns)
@@ -3046,6 +3184,34 @@ class PornhubBotApp:
                     self.storage.save()
                     self.ph.set_proxy(nxt)
                     await event.answer("Switched to next proxy.")
+                    txt, btns = self._proxy_view()
+                    await self._safe_edit(msg, txt, buttons=btns)
+                elif action == "prompt_set":
+                    self.state.awaiting_input[event.sender_id] = "px_set"
+                    await event.answer()
+                    await self._safe_edit(
+                        msg,
+                        "➕ <b>Set Proxy URL</b>\n<blockquote>Send <code>http://ip:port</code>, <code>socks5://user:pass@host:port</code>, or <code>off</code>.</blockquote>",
+                        buttons=[[Button.inline("❌ Cancel", data=b"px:cancel_input"), Button.inline("⬅️ Back", data=b"nav:proxy")]],
+                    )
+                elif action == "prompt_list":
+                    self.state.awaiting_input[event.sender_id] = "px_list"
+                    await event.answer()
+                    await self._safe_edit(
+                        msg,
+                        "🔗 <b>Set Proxy List URL</b>\n<blockquote>Send a ProxyScrape or plain-text proxy list URL (<code>https://...</code>).</blockquote>",
+                        buttons=[[Button.inline("❌ Cancel", data=b"px:cancel_input"), Button.inline("⬅️ Back", data=b"nav:proxy")]],
+                    )
+                elif action == "cancel_input":
+                    self.state.awaiting_input.pop(event.sender_id, None)
+                    await event.answer("Cancelled.")
+                    txt, btns = self._proxy_view()
+                    await self._safe_edit(msg, txt, buttons=btns)
+                elif action == "autorotate":
+                    cur = bool(self.storage.data["settings"].get("auto_rotate_proxy", True))
+                    self.storage.data["settings"]["auto_rotate_proxy"] = not cur
+                    self.storage.save()
+                    await event.answer(f"Auto-rotate {'enabled' if not cur else 'disabled'}.")
                     txt, btns = self._proxy_view()
                     await self._safe_edit(msg, txt, buttons=btns)
                 elif action == "off":
@@ -3079,6 +3245,30 @@ class PornhubBotApp:
                     await event.answer("Checking outbound IP…")
                     ip = await self.vpn.check_public_ip()
                     txt, btns = self._vpn_view(public_ip=ip)
+                    await self._safe_edit(msg, txt, buttons=btns)
+                elif action == "prompt_upload":
+                    self.state.awaiting_input[event.sender_id] = "vpn_config"
+                    await event.answer()
+                    await self._safe_edit(
+                        msg,
+                        "📤 <b>Upload or Paste VPN Config</b>\n"
+                        "<blockquote>Send any <code>.conf</code> (WireGuard) or <code>.ovpn</code> (OpenVPN) file in this chat, "
+                        "or paste the config text directly.</blockquote>",
+                        buttons=[[Button.inline("❌ Cancel", data=b"vpn:cancel_input"), Button.inline("⬅️ Back", data=b"nav:vpn")]],
+                    )
+                elif action == "prompt_auth":
+                    self.state.awaiting_input[event.sender_id] = "vpn_auth"
+                    await event.answer()
+                    await self._safe_edit(
+                        msg,
+                        "🔑 <b>Set OpenVPN Credentials</b>\n"
+                        "<blockquote>Send <code>username password</code> in one message (auto-deleted for privacy).</blockquote>",
+                        buttons=[[Button.inline("❌ Cancel", data=b"vpn:cancel_input"), Button.inline("⬅️ Back", data=b"nav:vpn")]],
+                    )
+                elif action == "cancel_input":
+                    self.state.awaiting_input.pop(event.sender_id, None)
+                    await event.answer("Cancelled.")
+                    txt, btns = self._vpn_view()
                     await self._safe_edit(msg, txt, buttons=btns)
                 elif action == "clear":
                     await self.vpn.clear_config()
@@ -3287,10 +3477,50 @@ class PornhubBotApp:
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=self.cfg.io_thread_workers))
         tg_proxy_url = await self._resolve_startup_tg_proxy()
-        self._init_async_resources(tg_proxy_url=tg_proxy_url)
-        self.register_handlers()
+        candidates: list[str | None] = [tg_proxy_url]
+        if self.proxy_pool.working:
+            for p in self.proxy_pool.working[1:4]:
+                if p not in candidates:
+                    candidates.append(p)
+
+        # Clean stale phdl_* temp folders older than 2 hours
+        base_tmp = self.cfg.download_dir or Path(tempfile.gettempdir())
+        cutoff = time.time() - 7200
+        for stale in base_tmp.glob("phdl_*"):
+            try:
+                if stale.is_dir() and stale.stat().st_mtime < cutoff:
+                    shutil.rmtree(stale, ignore_errors=True)
+            except Exception:
+                pass
         health_srv = await start_health_server(self.cfg.health_port)
-        await self.client.start(bot_token=self.cfg.bot_token)
+        last_exc: Exception | None = None
+        for idx, candidate in enumerate(candidates):
+            self.client = None
+            self._init_async_resources(tg_proxy_url=candidate)
+            self.register_handlers()
+            try:
+                await self.client.start(bot_token=self.cfg.bot_token)
+                if candidate:
+                    self.ph.set_proxy(candidate)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                logger.warning(
+                    "Telethon startup attempt %d/%d failed (%s).",
+                    idx + 1,
+                    len(candidates),
+                    exc,
+                )
+                try:
+                    await self.client.disconnect()
+                except Exception:
+                    pass
+        if last_exc is not None:
+            if health_srv:
+                health_srv.close()
+                await health_srv.wait_closed()
+            raise last_exc
         me = await self.client.get_me()
         logger.info("Bot started as @%s (storage=%s, upload_workers=%d)", me.username, self.storage.mode, self.cfg.upload_workers)
         try:
