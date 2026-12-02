@@ -8,7 +8,7 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-apt-get update && apt-get install -y python3 python3-venv python3-pip ffmpeg gcc libjpeg62-turbo-dev zlib1g-dev
+apt-get update && apt-get install -y python3 python3-venv python3-pip ffmpeg gcc libjpeg-dev zlib1g-dev
 
 if [[ "$SCRIPT_DIR" != "$INSTALL_DIR" ]]; then
   mkdir -p "$INSTALL_DIR"
