@@ -86,6 +86,13 @@ python run.py
 - **Docker / Cloud:** Run `docker compose up -d --build` (set `HEALTH_PORT=8080` for Render/Koyeb/Railway).
 - **Kaggle / Google Colab:** Click the **Open in Colab** or **Open in Kaggle** badge at the top of this README.
 
+## Troubleshooting & Environment Notes
+
+- **Kaggle & Google Colab (`HTTP 403` / No `/dev/net/tun`):** Kaggle and Colab run on Google Cloud datacenter IPs that Pornhub frequently blocks with `HTTP 403` (`AccessDeniedError` / `MediaLoadError`). Kernel VPNs (`openvpn`, `wg-quick`) also cannot run there because `/dev/net/tun` is disabled, and Kaggle may terminate notebooks that bulk-probe public proxy lists. Use a single dedicated `PROXY_URL` (HTTP/SOCKS5) or install `wireproxy` (userspace WireGuard) for your `.conf` file.
+- **Container VPS without `/dev/net/tun`:** On LXC/OpenVZ/container VPSes where `/dev/net/tun` is missing, install `wireproxy` (`GOBIN=/usr/local/bin go install github.com/windtf/wireproxy/cmd/wireproxy@latest`) so your uploaded WireGuard `.conf` runs in userspace without `/dev/net/tun` or root—or use `/admin` → **🔀 Proxy** (`Fetch & Test (PH)`).
+- **Restricted Sandboxes (`blitz.cloud` / Firewalled VMs):** Hosts whose egress firewall blocks `1.1.1.1`, Telegram MTProto (`149.154.167.51:443`), VPNs, and external proxies cannot connect to Telegram; deploy on a standard unrestricted Ubuntu VPS, Docker host, local PC, or Termux instead.
+- **Ubuntu 24.04 (`noble`) Packages:** `scripts/run_vps.sh` uses `libjpeg-dev` (not `libjpeg62-turbo-dev`) for Pillow compilation.
+
 ## License & Disclaimer
 
 - **License:** Licensed under **GNU AGPLv3** in compliance with [EchterAlsFake/unofficial-api-for-pornhub](https://github.com/EchterAlsFake/PHUB) and [EchterAlsFake/eaf_base_api](https://github.com/EchterAlsFake/eaf_base_api).

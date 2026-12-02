@@ -1468,8 +1468,8 @@ def friendly_error(exc: Exception) -> str:
         return f"Failed to load video stream: {msg}"
     if isinstance(exc, AccessDeniedError):
         return (
-            "HTTP 403 Access Denied from Pornhub. Cloud/datacenter IPs (like Kaggle/Colab/VPS) "
-            "or geo-restricted regions are often blocked — set PROXY_URL in .env to a non-blocked proxy."
+            "HTTP 403 Access Denied from Pornhub. Cloud/datacenter IPs (Kaggle, Colab, or some VPS ranges) "
+            "are often blocked — connect userspace wireproxy (/vpn) or set/rotate a proxy (/proxy)."
         )
     if isinstance(exc, BotDetection):
         return "Blocked by anti-bot protection. Retry later or configure PROXY_URL."
