@@ -65,6 +65,11 @@ except ImportError:
     from base_api.modules.errors import DownloadCancelled, DownloadFailed  # type: ignore
     BotDetection = NetworkError = NotFound = ProxyError = RegionBlocked = VideoUnavailable = Exception  # type: ignore
 
+try:
+    from base_api.modules.errors import AccessDeniedError  # type: ignore
+except ImportError:
+    AccessDeniedError = type("AccessDeniedError", (Exception,), {})
+
 if hasattr(sys.stdout, "reconfigure"):
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -129,6 +134,7 @@ class Config:
     download_dir: Path | None = None
     bot_data_file: Path = field(default_factory=lambda: Path("bot_data.json"))
     custom_thumbs_dir: Path = field(default_factory=lambda: Path("user_thumbs"))
+    vpn_dir: Path = field(default_factory=lambda: Path("vpn_configs"))
     database_url: str = ""
     mongodb_uri: str = ""
     mongodb_db: str = "pornhub_bot"
@@ -141,6 +147,8 @@ class Config:
     upload_timeout_sec: int = 1800
     meta_cache_ttl_sec: int = 900
     proxy_url: str | None = None
+    proxy_list_url: str | None = None
+    request_delay_sec: float | None = None
     max_bandwidth_mbps: float | None = None
     ffmpeg_path: str | None = None
     force_sub_channel: str = ""
@@ -173,6 +181,8 @@ class Config:
 
         thumbs_dir = Path(os.getenv("CUSTOM_THUMBS_DIR", "user_thumbs")).resolve()
         thumbs_dir.mkdir(parents=True, exist_ok=True)
+        vpn_dir = Path(os.getenv("VPN_DIR", "vpn_configs")).resolve()
+        vpn_dir.mkdir(parents=True, exist_ok=True)
 
         log_ch_raw = os.getenv("LOG_CHANNEL_ID", "").strip()
         log_ch = int(log_ch_raw) if log_ch_raw and log_ch_raw.lstrip("-").isdigit() else None
@@ -195,6 +205,7 @@ class Config:
             download_dir=dl_dir,
             bot_data_file=Path(os.getenv("BOT_DATA_FILE", "bot_data.json")),
             custom_thumbs_dir=thumbs_dir,
+            vpn_dir=vpn_dir,
             database_url=os.getenv("DATABASE_URL", "").strip(),
             mongodb_uri=os.getenv("MONGODB_URI", "").strip(),
             mongodb_db=os.getenv("MONGODB_DB", "pornhub_bot").strip() or "pornhub_bot",
@@ -207,6 +218,8 @@ class Config:
             upload_timeout_sec=max(60, int(os.getenv("UPLOAD_TIMEOUT_SEC", "1800"))),
             meta_cache_ttl_sec=max(60, int(os.getenv("META_CACHE_TTL_SEC", "900"))),
             proxy_url=os.getenv("PROXY_URL", "").strip() or None,
+            proxy_list_url=os.getenv("PROXY_LIST_URL", "").strip() or None,
+            request_delay_sec=_parse_float(os.getenv("REQUEST_DELAY_SEC")),
             max_bandwidth_mbps=_parse_float(os.getenv("MAX_BANDWIDTH_MBPS")),
             ffmpeg_path=os.getenv("FFMPEG_PATH", "").strip() or None,
             force_sub_channel=os.getenv("FORCE_SUB_CHANNEL", "").strip(),
@@ -231,6 +244,8 @@ def _default_data() -> dict[str, Any]:
             "paused": False,
             "force_sub_channel": "",
             "log_channel_id": None,
+            "proxy_url": "",
+            "proxy_list_url": "",
         },
         "stats": {
             "total_downloads": 0,
@@ -346,6 +361,10 @@ class StorageBackend:
                 base["settings"]["force_sub_channel"] = self.cfg.force_sub_channel
             if base["settings"].get("log_channel_id") is None and self.cfg.log_channel_id is not None:
                 base["settings"]["log_channel_id"] = self.cfg.log_channel_id
+            if not base["settings"].get("proxy_url") and self.cfg.proxy_url:
+                base["settings"]["proxy_url"] = self.cfg.proxy_url
+            if not base["settings"].get("proxy_list_url") and self.cfg.proxy_list_url:
+                base["settings"]["proxy_list_url"] = self.cfg.proxy_list_url
             self.data = base
 
     def save(self) -> None:
@@ -867,10 +886,19 @@ class PornhubService:
             self._api_sem = asyncio.Semaphore(self.cfg.api_concurrency)
         return self._api_sem
 
+    def set_proxy(self, proxy_url: str | None) -> None:
+        """Hot-reload pornhub_api.Client with a new proxy URL (or None to disable)."""
+        self.cfg.proxy_url = proxy_url.strip() if proxy_url and proxy_url.strip() else None
+        self._client = self._build_client()
+        self.cache = MetadataCache(ttl_sec=self.cfg.meta_cache_ttl_sec)
+
     def _build_client(self) -> PHClient:
         rc_kwargs: dict[str, Any] = {}
         if self.cfg.proxy_url:
             rc_kwargs["proxy"] = self.cfg.proxy_url
+        if self.cfg.request_delay_sec is not None:
+            rc_kwargs["delay"] = self.cfg.request_delay_sec
+            rc_kwargs["request_delay"] = self.cfg.request_delay_sec
         if self.cfg.max_bandwidth_mbps is not None:
             rc_kwargs["max_bandwidth_mb"] = self.cfg.max_bandwidth_mbps
         if self.cfg.ffmpeg_path:
@@ -1063,6 +1091,11 @@ def friendly_error(exc: Exception) -> str:
         return "This video is unavailable, private, or removed."
     if isinstance(exc, RegionBlocked):
         return "This video is region-blocked for the server. Configure PROXY_URL in .env."
+    if isinstance(exc, AccessDeniedError):
+        return (
+            "HTTP 403 Access Denied from Pornhub. Cloud/datacenter IPs (like Kaggle/Colab/VPS) "
+            "or geo-restricted regions are often blocked — set PROXY_URL in .env to a non-blocked proxy."
+        )
     if isinstance(exc, BotDetection):
         return "Blocked by anti-bot protection. Retry later or configure PROXY_URL."
     if isinstance(exc, ProxyError):
@@ -1163,6 +1196,356 @@ class RuntimeState:
 
 
 # ---------------------------------------------------------------------------
+# Admin Proxy Manager (Single Proxy & ProxyScrape / Text Proxy List Loader)
+# ---------------------------------------------------------------------------
+
+PROXY_LINE_RE = re.compile(
+    r"^(?:https?|socks4|socks5)://(?:[^:@\s]+:[^@\s]+@)?[A-Za-z0-9.-]+:\d{2,5}$",
+    re.IGNORECASE,
+)
+
+
+def mask_proxy_url(proxy_url: str | None) -> str:
+    """Hide embedded credentials when displaying a proxy URL in Telegram."""
+    if not proxy_url:
+        return "None (Direct)"
+    return re.sub(r"://([^:@/]+):([^@/]+)@", r"://\1:***@", proxy_url)
+
+
+def parse_proxy_list_text(raw_text: str) -> list[str]:
+    """Parse newline-separated protocol://ip:port lines (e.g. ProxyScrape v4 format)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in (raw_text or "").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if "://" not in s and re.match(r"^[A-Za-z0-9.-]+:\d{2,5}$", s):
+            s = f"http://{s}"
+        if PROXY_LINE_RE.match(s) and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+class ProxyPoolManager:
+    """Fetches, tests, and rotates HTTP/SOCKS proxies from a text API (e.g. ProxyScrape)."""
+
+    def __init__(self) -> None:
+        self.working: list[str] = []
+        self._idx: int = -1
+
+    async def fetch_and_test(self, list_url: str, max_probe: int = 20, timeout_sec: float = 4.0) -> list[str]:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(list_url) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"Proxy list endpoint returned HTTP {resp.status}.")
+                raw_text = await resp.text()
+
+        candidates = parse_proxy_list_text(raw_text)
+        if not candidates:
+            raise RuntimeError("No valid protocol://ip:port proxies found in the response.")
+
+        # Prefer HTTP/HTTPS proxies for fast aiohttp probing (SOCKS proxies are kept as fallback)
+        http_candidates = [p for p in candidates if p.lower().startswith(("http://", "https://"))][:max_probe]
+        socks_candidates = [p for p in candidates if p.lower().startswith(("socks4://", "socks5://"))][:5]
+
+        sem = asyncio.Semaphore(10)
+        verified: list[tuple[float, str]] = []
+
+        async def _probe(proxy_url: str) -> None:
+            async with sem:
+                t0 = time.monotonic()
+                try:
+                    p_timeout = aiohttp.ClientTimeout(total=timeout_sec)
+                    async with aiohttp.ClientSession(timeout=p_timeout) as s:
+                        async with s.get("https://api.ipify.org?format=json", proxy=proxy_url) as r:
+                            if r.status == 200:
+                                verified.append((time.monotonic() - t0, proxy_url))
+                except Exception:
+                    pass
+
+        await asyncio.gather(*(_probe(p) for p in http_candidates))
+        verified.sort(key=lambda pair: pair[0])
+        self.working = [p for _, p in verified] + socks_candidates
+        self._idx = 0 if self.working else -1
+        return self.working
+
+    def current(self) -> str | None:
+        if 0 <= self._idx < len(self.working):
+            return self.working[self._idx]
+        return None
+
+    def next_proxy(self) -> str | None:
+        if not self.working:
+            return None
+        self._idx = (self._idx + 1) % len(self.working)
+        return self.working[self._idx]
+
+
+# ---------------------------------------------------------------------------
+# Proton VPN Manager (OpenVPN .ovpn & WireGuard .conf — Admin Only)
+# ---------------------------------------------------------------------------
+
+_DANGEROUS_OVPN_DIRECTIVES = {
+    "script-security", "up", "down", "route-up", "route-pre-down",
+    "ipchange", "client-connect", "client-disconnect", "learn-address",
+    "auth-user-pass-verify", "tls-verify", "plugin",
+}
+_DANGEROUS_WG_KEYS = {"preup", "postup", "predown", "postdown"}
+
+
+def sanitize_vpn_config(raw_text: str, kind: str) -> str:
+    """Validate and strip shell-execution directives from uploaded .ovpn / .conf files."""
+    if not raw_text or not raw_text.strip():
+        raise ValueError("Uploaded VPN config file is empty.")
+    if len(raw_text.encode("utf-8", errors="ignore")) > 256 * 1024:
+        raise ValueError("VPN config file is too large (max 256 KB).")
+
+    clean_lines: list[str] = []
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
+            clean_lines.append(raw_line)
+            continue
+        if kind == "openvpn":
+            directive = stripped.split()[0].lower()
+            if directive in _DANGEROUS_OVPN_DIRECTIVES:
+                continue
+            if directive == "auth-user-pass":
+                # Managed via our 0600 auth file at runtime
+                continue
+            clean_lines.append(raw_line)
+        elif kind == "wireguard":
+            key = stripped.split("=", 1)[0].strip().lower()
+            if key in _DANGEROUS_WG_KEYS:
+                continue
+            clean_lines.append(raw_line)
+        else:
+            raise ValueError("Unsupported VPN config type.")
+
+    result = "\n".join(clean_lines).strip() + "\n"
+    if kind == "wireguard" and ("[interface]" not in result.lower() or "[peer]" not in result.lower()):
+        raise ValueError("Invalid WireGuard .conf file (missing [Interface] or [Peer] section).")
+    if kind == "openvpn" and "remote " not in result.lower():
+        raise ValueError("Invalid OpenVPN .ovpn file (missing 'remote' directive).")
+    return result
+
+
+class ProtonVPNManager:
+    """Admin-controlled Proton VPN runner supporting OpenVPN (.ovpn) and WireGuard (.conf)."""
+
+    def __init__(self, vpn_dir: Path) -> None:
+        self.vpn_dir = vpn_dir
+        self.vpn_dir.mkdir(parents=True, exist_ok=True)
+        self._meta_file = self.vpn_dir / "vpn_meta.json"
+        self._auth_file = self.vpn_dir / "proton_auth.txt"
+        self._ovpn_proc: asyncio.subprocess.Process | None = None
+        self._wg_active_conf: Path | None = None
+        self._connected: bool = False
+        self._last_error: str = ""
+        self._meta: dict[str, Any] = self._load_meta()
+
+    def _load_meta(self) -> dict[str, Any]:
+        if self._meta_file.exists():
+            try:
+                return json.loads(self._meta_file.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return {"kind": "", "filename": "", "config_path": ""}
+
+    def _save_meta(self) -> None:
+        self._meta_file.write_text(json.dumps(self._meta, indent=2), encoding="utf-8")
+
+    @property
+    def kind(self) -> str:
+        return str(self._meta.get("kind", ""))
+
+    @property
+    def filename(self) -> str:
+        return str(self._meta.get("filename", ""))
+
+    @property
+    def config_path(self) -> Path | None:
+        raw = self._meta.get("config_path", "")
+        p = Path(raw) if raw else None
+        return p if p and p.exists() else None
+
+    @property
+    def has_auth(self) -> bool:
+        return self._auth_file.exists() and self._auth_file.stat().st_size > 0
+
+    @property
+    def is_connected(self) -> bool:
+        if self.kind == "openvpn":
+            return self._ovpn_proc is not None and self._ovpn_proc.returncode is None
+        if self.kind == "wireguard":
+            return self._connected and self._wg_active_conf is not None
+        return False
+
+    def save_config(self, filename: str, raw_bytes: bytes) -> tuple[str, Path]:
+        lower = filename.lower()
+        if lower.endswith(".ovpn"):
+            kind = "openvpn"
+            target_name = "proton.ovpn"
+        elif lower.endswith(".conf"):
+            kind = "wireguard"
+            target_name = "wg0.conf"
+        else:
+            raise ValueError("Unsupported file. Upload a Proton VPN .ovpn (OpenVPN) or .conf (WireGuard) file.")
+
+        text = raw_bytes.decode("utf-8", errors="strict")
+        sanitized = sanitize_vpn_config(text, kind)
+        dest = self.vpn_dir / target_name
+        dest.write_text(sanitized, encoding="utf-8")
+        try:
+            os.chmod(dest, 0o600)
+        except Exception:
+            pass
+
+        self._meta = {"kind": kind, "filename": filename, "config_path": str(dest)}
+        self._save_meta()
+        self._last_error = ""
+        return kind, dest
+
+    def save_auth(self, username: str, password: str) -> None:
+        if not username.strip() or not password.strip():
+            raise ValueError("Both username and password are required.")
+        self._auth_file.write_text(f"{username.strip()}\n{password.strip()}\n", encoding="utf-8")
+        try:
+            os.chmod(self._auth_file, 0o600)
+        except Exception:
+            pass
+
+    async def clear_config(self) -> None:
+        await self.disconnect()
+        for p in (self.vpn_dir / "proton.ovpn", self.vpn_dir / "wg0.conf", self._auth_file):
+            if p.exists():
+                p.unlink(missing_ok=True)
+        self._meta = {"kind": "", "filename": "", "config_path": ""}
+        self._save_meta()
+        self._last_error = ""
+
+    async def connect(self) -> tuple[bool, str]:
+        cfg = self.config_path
+        if not cfg:
+            return False, "No Proton VPN config uploaded. Reply to a .ovpn or .conf file with /setvpn."
+        if self.is_connected:
+            return True, f"Proton VPN ({self.kind}) is already connected."
+
+        if not Path("/dev/net/tun").exists():
+            msg = (
+                "/dev/net/tun is unavailable in this environment (common on Kaggle/Colab). "
+                "Use a Linux VPS or Docker with --cap-add=NET_ADMIN --device=/dev/net/tun, or configure PROXY_URL."
+            )
+            self._last_error = msg
+            return False, msg
+
+        if self.kind == "openvpn":
+            ovpn_bin = shutil.which("openvpn")
+            if not ovpn_bin:
+                msg = "openvpn binary not found. Install openvpn (apt install openvpn)."
+                self._last_error = msg
+                return False, msg
+            if not self.has_auth:
+                msg = "Proton OpenVPN credentials not set. Run /vpnauth <username> <password> first."
+                self._last_error = msg
+                return False, msg
+
+            cmd = [
+                ovpn_bin,
+                "--config", str(cfg),
+                "--auth-user-pass", str(self._auth_file),
+                "--auth-nocache",
+                "--connect-retry-max", "2",
+            ]
+            self._ovpn_proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            # Wait briefly to detect immediate startup failures
+            await asyncio.sleep(3.5)
+            if self._ovpn_proc.returncode is not None:
+                out = b""
+                if self._ovpn_proc.stdout:
+                    out = await self._ovpn_proc.stdout.read(2048)
+                err = out.decode("utf-8", errors="ignore").strip()[-280:] or f"exit code {self._ovpn_proc.returncode}"
+                self._ovpn_proc = None
+                self._last_error = err
+                return False, f"OpenVPN exited early: {err}"
+            self._connected = True
+            self._last_error = ""
+            return True, f"Proton VPN (OpenVPN) started using {self.filename}."
+
+        if self.kind == "wireguard":
+            wg_bin = shutil.which("wg-quick")
+            if not wg_bin:
+                msg = "wg-quick not found. Install wireguard-tools (apt install wireguard-tools iproute2)."
+                self._last_error = msg
+                return False, msg
+            proc = await asyncio.create_subprocess_exec(
+                wg_bin, "up", str(cfg),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=25)
+            if proc.returncode != 0:
+                err = stderr.decode("utf-8", errors="ignore").strip()[-280:] or f"exit code {proc.returncode}"
+                self._last_error = err
+                return False, f"wg-quick up failed: {err}"
+            self._wg_active_conf = cfg
+            self._connected = True
+            self._last_error = ""
+            return True, f"Proton VPN (WireGuard) connected using {self.filename}."
+
+        return False, "Unsupported VPN configuration type."
+
+    async def disconnect(self) -> tuple[bool, str]:
+        if self._ovpn_proc is not None:
+            try:
+                if self._ovpn_proc.returncode is None:
+                    self._ovpn_proc.terminate()
+                    try:
+                        await asyncio.wait_for(self._ovpn_proc.wait(), timeout=6)
+                    except asyncio.TimeoutError:
+                        self._ovpn_proc.kill()
+            finally:
+                self._ovpn_proc = None
+                self._connected = False
+            return True, "Proton VPN (OpenVPN) disconnected."
+
+        if self._wg_active_conf is not None:
+            wg_bin = shutil.which("wg-quick")
+            if wg_bin:
+                proc = await asyncio.create_subprocess_exec(
+                    wg_bin, "down", str(self._wg_active_conf),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await asyncio.wait_for(proc.communicate(), timeout=20)
+            self._wg_active_conf = None
+            self._connected = False
+            return True, "Proton VPN (WireGuard) disconnected."
+
+        self._connected = False
+        return True, "Proton VPN is already disconnected."
+
+    async def check_public_ip(self) -> str:
+        try:
+            timeout = aiohttp.ClientTimeout(total=10)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get("https://api.ipify.org?format=json") as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        return str(data.get("ip", "Unknown"))
+        except Exception as exc:
+            return f"Error ({exc})"
+        return "Unknown"
+
+
+# ---------------------------------------------------------------------------
 # Optional HTTP Healthcheck Server (for Render / Koyeb / Railway / VPS)
 # ---------------------------------------------------------------------------
 
@@ -1200,6 +1583,11 @@ class PornhubBotApp:
         self.storage = StorageBackend(cfg)
         self.ph = PornhubService(cfg)
         self.state = RuntimeState()
+        self.vpn = ProtonVPNManager(cfg.vpn_dir)
+        self.proxy_pool = ProxyPoolManager()
+        saved_proxy = self.storage.data['settings'].get('proxy_url', '').strip()
+        if saved_proxy and saved_proxy != (self.cfg.proxy_url or ''):
+            self.ph.set_proxy(saved_proxy)
         self.dl_sem: asyncio.Semaphore | None = None
         self.upload_slots: asyncio.Semaphore | None = None
         self.client: TelegramClient | None = None
@@ -1423,7 +1811,69 @@ class PornhubBotApp:
                 Button.inline("💾 Backup JSON", data=b"adm:backup"),
                 Button.inline("📊 Export CSV", data=b"adm:csv"),
             ],
+            [
+                Button.inline(f"🌐 Proton VPN ({'🟢 ON' if self.vpn.is_connected else '🔴 OFF'})", data=b"nav:vpn"),
+                Button.inline(f"🔀 Proxy ({'🟢 ON' if self.cfg.proxy_url else '🔴 OFF'})", data=b"nav:proxy"),
+            ],
             [Button.inline("⬅️ Home", data=b"nav:home"), Button.inline("✖ Close", data=b"close")],
+        ]
+        return text, buttons
+
+    def _proxy_view(self) -> tuple[str, list[list[Any]]]:
+        active = mask_proxy_url(self.cfg.proxy_url)
+        list_url = self.storage.data["settings"].get("proxy_list_url", "").strip() or (self.cfg.proxy_list_url or "")
+        text = (
+            "🔀 <b>Proxy Manager (Admin)</b>\n"
+            "<blockquote>"
+            f"📡 <b>Active Proxy:</b> <code>{escape(active)}</code>\n"
+            f"📋 <b>Tested Pool:</b> {len(self.proxy_pool.working)} working proxy(s)\n"
+            f"🔗 <b>List URL:</b> <code>{escape(list_url[:60] + ('…' if len(list_url) > 60 else '') if list_url else 'Not set')}</code>\n\n"
+            "<b>Commands:</b>\n"
+            "• <code>/setproxy http://ip:port</code> (or <code>off</code>)\n"
+            "• <code>/loadproxies &lt;proxy_list_url&gt;</code> — Fetch &amp; test ProxyScrape list"
+            "</blockquote>"
+        )
+        buttons = [
+            [
+                Button.inline("🔄 Fetch & Test List", data=b"px:fetch"),
+                Button.inline("⏭ Next Proxy", data=b"px:next"),
+            ],
+            [
+                Button.inline("❌ Disable Proxy", data=b"px:off"),
+                Button.inline("🔄 Refresh", data=b"nav:proxy"),
+            ],
+            [Button.inline("⬅️ Admin", data=b"nav:admin"), Button.inline("✖ Close", data=b"close")],
+        ]
+        return text, buttons
+
+    def _vpn_view(self, public_ip: str | None = None) -> tuple[str, list[list[Any]]]:
+        status_label = "🟢 Connected" if self.vpn.is_connected else "🔴 Disconnected"
+        cfg_label = f"<code>{escape(self.vpn.filename)}</code> ({self.vpn.kind})" if self.vpn.config_path else "<i>None uploaded</i>"
+        auth_label = "✅ Saved" if self.vpn.has_auth else ("N/A (WireGuard)" if self.vpn.kind == "wireguard" else "❌ Not set")
+        tun_ok = "✅ Available" if Path("/dev/net/tun").exists() else "❌ Missing (use VPS/Docker or PROXY_URL)"
+        ip_line = f"\n🌍 <b>Public IP:</b> <code>{escape(public_ip)}</code>" if public_ip else ""
+        err_line = f"\n⚠️ <b>Last Error:</b> {escape(self.vpn._last_error[:140])}" if self.vpn._last_error else ""
+        text = (
+            "🌐 <b>Proton VPN Manager (Admin)</b>\n"
+            "<blockquote>"
+            f"📡 <b>Status:</b> {status_label}\n"
+            f"📄 <b>Config:</b> {cfg_label}\n"
+            f"🔑 <b>OpenVPN Auth:</b> {auth_label}\n"
+            f"🔌 <b>TUN Device:</b> {tun_ok}"
+            f"{ip_line}{err_line}\n\n"
+            "<b>Setup:</b> Reply to a Proton <code>.ovpn</code> or <code>.conf</code> file with <code>/setvpn</code>. "
+            "For OpenVPN, set credentials with <code>/vpnauth user pass</code>."
+            "</blockquote>"
+        )
+        toggle_btn = (
+            Button.inline("🔴 Disconnect", data=b"vpn:disconnect")
+            if self.vpn.is_connected
+            else Button.inline("🟢 Connect", data=b"vpn:connect")
+        )
+        buttons = [
+            [toggle_btn, Button.inline("🌍 Check IP", data=b"vpn:ip")],
+            [Button.inline("🔄 Refresh", data=b"nav:vpn"), Button.inline("🗑 Clear Config", data=b"vpn:clear")],
+            [Button.inline("⬅️ Admin", data=b"nav:admin"), Button.inline("✖ Close", data=b"close")],
         ]
         return text, buttons
 
@@ -2246,6 +2696,141 @@ class PornhubBotApp:
             bio.name = f"pornhub_bot_users_{datetime.now(timezone.utc).strftime('%Y%m%d')}.csv"
             await self.client.send_file(event.chat_id, bio, caption="📊 Users CSV export")
 
+        @self.client.on(events.NewMessage(pattern=r"^/vpn(?:\s|$)"))
+        async def cmd_vpn(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            txt, btns = self._vpn_view()
+            await event.reply(txt, parse_mode="html", buttons=btns)
+
+        @self.client.on(events.NewMessage(pattern=r"^/setvpn(?:\s|$)"))
+        async def cmd_setvpn(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            target_msg = event if event.document else await event.get_reply_message()
+            if not target_msg or not target_msg.document:
+                await event.reply(
+                    "Reply to a Proton VPN <code>.ovpn</code> (OpenVPN) or <code>.conf</code> (WireGuard) file with <code>/setvpn</code>.",
+                    parse_mode="html",
+                )
+                return
+            fname = target_msg.file.name if target_msg.file and target_msg.file.name else "proton.conf"
+            raw = await target_msg.download_media(bytes)
+            if not raw:
+                await event.reply("⚠️ Could not download the attached config file.")
+                return
+            try:
+                kind, _ = self.vpn.save_config(fname, raw)
+            except Exception as exc:
+                await event.reply(f"⚠️ {escape(str(exc))}", parse_mode="html")
+                return
+            txt, btns = self._vpn_view()
+            await event.reply(f"✅ Saved Proton VPN ({kind}) config: <code>{escape(fname)}</code>\n\n" + txt, parse_mode="html", buttons=btns)
+
+        @self.client.on(events.NewMessage(pattern=r"^/vpnauth\s+(\S+)\s+(\S+)$"))
+        async def cmd_vpnauth(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            user, pwd = event.pattern_match.group(1), event.pattern_match.group(2)
+            try:
+                await event.delete()
+            except Exception:
+                pass
+            try:
+                self.vpn.save_auth(user, pwd)
+            except Exception as exc:
+                await event.respond(f"⚠️ {escape(str(exc))}", parse_mode="html")
+                return
+            txt, btns = self._vpn_view()
+            await event.respond("✅ Proton OpenVPN credentials saved (<code>0600</code>). Your command message was deleted for privacy.\n\n" + txt, parse_mode="html", buttons=btns)
+
+        @self.client.on(events.NewMessage(pattern=r"^/vpnconnect(?:\s|$)"))
+        async def cmd_vpnconnect(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            status = await event.reply("🔌 <i>Connecting Proton VPN…</i>", parse_mode="html")
+            ok, msg_txt = await self.vpn.connect()
+            ip = await self.vpn.check_public_ip() if ok else None
+            txt, btns = self._vpn_view(public_ip=ip)
+            prefix = f"{'✅' if ok else '⚠️'} {escape(msg_txt)}\n\n"
+            await self._safe_edit(status, prefix + txt, buttons=btns)
+
+        @self.client.on(events.NewMessage(pattern=r"^/vpndisconnect(?:\s|$)"))
+        async def cmd_vpndisconnect(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            _, msg_txt = await self.vpn.disconnect()
+            txt, btns = self._vpn_view()
+            await event.reply(f"🔴 {escape(msg_txt)}\n\n" + txt, parse_mode="html", buttons=btns)
+
+        @self.client.on(events.NewMessage(pattern=r"^/vpnip(?:\s|$)"))
+        async def cmd_vpnip(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            ip = await self.vpn.check_public_ip()
+            txt, btns = self._vpn_view(public_ip=ip)
+            await event.reply(txt, parse_mode="html", buttons=btns)
+
+        @self.client.on(events.NewMessage(pattern=r"^/proxy(?:\s|$)"))
+        async def cmd_proxy(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            txt, btns = self._proxy_view()
+            await event.reply(txt, parse_mode="html", buttons=btns)
+
+        @self.client.on(events.NewMessage(pattern=r"^/setproxy\s+(\S+)$"))
+        async def cmd_setproxy(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            val = event.pattern_match.group(1).strip()
+            if val.lower() in {"off", "none", "clear"}:
+                self.storage.data["settings"]["proxy_url"] = ""
+                self.storage.save()
+                self.ph.set_proxy(None)
+                txt, btns = self._proxy_view()
+                await event.reply("✅ Proxy disabled.\n\n" + txt, parse_mode="html", buttons=btns)
+                return
+            if not PROXY_LINE_RE.match(val):
+                await event.reply(
+                    "⚠️ Invalid proxy format. Use <code>http://ip:port</code> or <code>socks5://user:pass@host:port</code>.",
+                    parse_mode="html",
+                )
+                return
+            self.storage.data["settings"]["proxy_url"] = val
+            self.storage.save()
+            self.ph.set_proxy(val)
+            txt, btns = self._proxy_view()
+            await event.reply(f"✅ Active proxy set to <code>{escape(mask_proxy_url(val))}</code>.\n\n" + txt, parse_mode="html", buttons=btns)
+
+        @self.client.on(events.NewMessage(pattern=r"^/loadproxies(?:\s+(\S+))?$"))
+        async def cmd_loadproxies(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            arg = (event.pattern_match.group(1) or "").strip()
+            list_url = arg or self.storage.data["settings"].get("proxy_list_url", "").strip() or (self.cfg.proxy_list_url or "")
+            if not list_url:
+                await event.reply("Usage: <code>/loadproxies &lt;proxy_list_url&gt;</code>", parse_mode="html")
+                return
+            self.storage.data["settings"]["proxy_list_url"] = list_url
+            self.storage.save()
+            status = await event.reply("🔄 <i>Fetching and testing proxies from list…</i>", parse_mode="html")
+            try:
+                working = await self.proxy_pool.fetch_and_test(list_url)
+            except Exception as exc:
+                await self._safe_edit(status, f"⚠️ {escape(str(exc))}")
+                return
+            if not working:
+                await self._safe_edit(status, "⚠️ No reachable proxies responded within timeout. Try again or use a private SOCKS5 proxy.")
+                return
+            best = self.proxy_pool.current()
+            if best:
+                self.storage.data["settings"]["proxy_url"] = best
+                self.storage.save()
+                self.ph.set_proxy(best)
+            txt, btns = self._proxy_view()
+            await self._safe_edit(status, f"✅ Found {len(working)} working proxy(s); activated fastest.\n\n" + txt, buttons=btns)
+
+
         # --- Direct URL Handler ---
 
         @self.client.on(events.NewMessage(func=lambda e: bool(e.raw_text) and not e.raw_text.startswith("/")))
@@ -2351,6 +2936,88 @@ class PornhubBotApp:
                     )
                 elif section == "admin" and self.storage.is_admin(event.sender_id):
                     txt, btns = self._admin_view()
+                    await self._safe_edit(msg, txt, buttons=btns)
+                elif section == "vpn" and self.storage.is_admin(event.sender_id):
+                    txt, btns = self._vpn_view()
+                    await self._safe_edit(msg, txt, buttons=btns)
+                elif section == "proxy" and self.storage.is_admin(event.sender_id):
+                    txt, btns = self._proxy_view()
+                    await self._safe_edit(msg, txt, buttons=btns)
+                return
+
+            if data.startswith("px:"):
+                if not self.storage.is_admin(event.sender_id):
+                    await event.answer("Admin only.", alert=True)
+                    return
+                action = data.split(":", 1)[1]
+                msg = await event.get_message()
+                if action == "fetch":
+                    list_url = self.storage.data["settings"].get("proxy_list_url", "").strip() or (self.cfg.proxy_list_url or "")
+                    if not list_url:
+                        await event.answer("Set a list URL first with /loadproxies <url>.", alert=True)
+                        return
+                    await event.answer("Fetching & testing proxies…")
+                    await self._safe_edit(msg, "🔄 <i>Fetching and testing proxies…</i>")
+                    try:
+                        working = await self.proxy_pool.fetch_and_test(list_url)
+                    except Exception as exc:
+                        txt, btns = self._proxy_view()
+                        await self._safe_edit(msg, f"⚠️ {escape(str(exc))}\n\n" + txt, buttons=btns)
+                        return
+                    best = self.proxy_pool.current()
+                    if best:
+                        self.storage.data["settings"]["proxy_url"] = best
+                        self.storage.save()
+                        self.ph.set_proxy(best)
+                    txt, btns = self._proxy_view()
+                    await self._safe_edit(msg, f"✅ Tested pool: {len(working)} working proxy(s).\n\n" + txt, buttons=btns)
+                elif action == "next":
+                    nxt = self.proxy_pool.next_proxy()
+                    if not nxt:
+                        await event.answer("No tested proxies in pool. Tap Fetch & Test List first.", alert=True)
+                        return
+                    self.storage.data["settings"]["proxy_url"] = nxt
+                    self.storage.save()
+                    self.ph.set_proxy(nxt)
+                    await event.answer("Switched to next proxy.")
+                    txt, btns = self._proxy_view()
+                    await self._safe_edit(msg, txt, buttons=btns)
+                elif action == "off":
+                    self.storage.data["settings"]["proxy_url"] = ""
+                    self.storage.save()
+                    self.ph.set_proxy(None)
+                    await event.answer("Proxy disabled.")
+                    txt, btns = self._proxy_view()
+                    await self._safe_edit(msg, txt, buttons=btns)
+                return
+
+            if data.startswith("vpn:"):
+                if not self.storage.is_admin(event.sender_id):
+                    await event.answer("Admin only.", alert=True)
+                    return
+                action = data.split(":", 1)[1]
+                msg = await event.get_message()
+                if action == "connect":
+                    await event.answer("Connecting Proton VPN…")
+                    await self._safe_edit(msg, "🔌 <i>Connecting Proton VPN…</i>")
+                    ok, info = await self.vpn.connect()
+                    ip = await self.vpn.check_public_ip() if ok else None
+                    txt, btns = self._vpn_view(public_ip=ip)
+                    await self._safe_edit(msg, f"{'✅' if ok else '⚠️'} {escape(info)}\n\n" + txt, buttons=btns)
+                elif action == "disconnect":
+                    await event.answer("Disconnecting…")
+                    _, info = await self.vpn.disconnect()
+                    txt, btns = self._vpn_view()
+                    await self._safe_edit(msg, f"🔴 {escape(info)}\n\n" + txt, buttons=btns)
+                elif action == "ip":
+                    await event.answer("Checking outbound IP…")
+                    ip = await self.vpn.check_public_ip()
+                    txt, btns = self._vpn_view(public_ip=ip)
+                    await self._safe_edit(msg, txt, buttons=btns)
+                elif action == "clear":
+                    await self.vpn.clear_config()
+                    await event.answer("VPN config cleared.")
+                    txt, btns = self._vpn_view()
                     await self._safe_edit(msg, txt, buttons=btns)
                 return
 
@@ -2527,6 +3194,7 @@ class PornhubBotApp:
             await self.client.run_until_disconnected()
         finally:
             self.state.cancel_all()
+            await self.vpn.disconnect()
             close_fn = getattr(self.ph._client, "close", None) or getattr(self.ph._client, "aclose", None)
             if callable(close_fn):
                 res = close_fn()

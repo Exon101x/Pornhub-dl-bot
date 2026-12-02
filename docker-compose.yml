@@ -5,5 +5,10 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    # Required for in-bot Proton VPN (OpenVPN / WireGuard) tunnel mode
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
     volumes:
       - ./data:/app/data

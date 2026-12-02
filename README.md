@@ -55,6 +55,9 @@ An asynchronous, cross-platform Telegram media downloader bot with **native 2 GB
 | `/maintenance [on\|off]`, `/pause [on\|off]` | Toggle global maintenance mode or pause new downloads |
 | `/setforcesub <@ch\|off>`, `/setlogchannel <id\|off>` | Configure force-subscribe channel(s) and download log mirroring |
 | `/backup`, `/exportcsv` | Download full JSON state backup or users CSV export |
+| `/vpn`, `/setvpn`, `/vpnauth <user> <pass>` | Manage Proton VPN (`.ovpn` / `.conf`) via Admin Panel (VPS/Docker with `NET_ADMIN`) |
+| `/vpnconnect`, `/vpndisconnect`, `/vpnip` | Connect/disconnect Proton VPN and check outbound IP |
+| `/proxy`, `/setproxy <url\|off>`, `/loadproxies [url]` | Manage active proxy or fetch/test/rotate proxies from a ProxyScrape list |
 | `/cancelall`, `/broadcast <msg>` | Cancel all active jobs or broadcast an HTML message to all users |
 
 ## Deployment (Any Machine)
