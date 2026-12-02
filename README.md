@@ -30,14 +30,18 @@ An asynchronous, cross-platform Telegram media downloader bot with **native 2 GB
 | Command | Description |
 | :--- | :--- |
 | `/start`, `/help` | Open the interactive Home Dashboard or view command help |
-| `/search <query>` | Search Pornhub with paginated results and numbered quick-pick buttons |
-| `/video <url>` | Fetch video metadata card and inline quality selector (or paste any URL) |
+| `/search <query>` (or type any text in DM) | Search by actor, actress, category, or keyword with 1-tap sorting & pagination |
+| `/video <url>`, `/info <url>`, `/random`, `/related <url>` | Fetch video card, metadata, random pick, or related videos |
 | `/audio <url>` | Download and extract MP3 audio via FFmpeg |
 | `/clip <start> <end> <url>` | Trim a video segment (`HH:MM:SS` / `MM:SS` / seconds) and upload |
 | `/rename <name> \| <url>` | Download a video with a custom output filename |
 | `/setprefix`, `/setsuffix` | Set or clear automatic filename prefix/suffix (`clear` to reset) |
 | `/setthumb`, `/clearthumb` | Reply to a photo to save a custom ≤320×320 JPEG thumbnail |
+| `/playlist`, `/channel`, `/model <url>` | Browse & batch-download from a playlist, channel, or creator profile |
+| `/follow`, `/unfollow`, `/watchlist` | Follow creators/keywords for new-upload notifications |
+| `/setwatermark <text\|clear>` | Overlay a custom FFmpeg text watermark on downloaded videos |
 | `/favorites`, `/history` | View saved favorite videos and recent download history |
+| `/premium`, `/refer`, `/redeem <code>`, `/paysupport` | Telegram Stars (`XTR`) VIP store, referral rewards, and promo codes |
 | `/settings` | Configure default quality, Auto-DL, Document mode, Spoiler, Remux, Page Size |
 | `/queue`, `/profile`, `/stats` | Inspect active server queue, daily quota, and download stats |
 | `/cancel` | Cancel all of your active downloads |
@@ -54,7 +58,8 @@ An asynchronous, cross-platform Telegram media downloader bot with **native 2 GB
 | `/resetquota <id\|all>` | Reset daily download quota for a specific user or all users |
 | `/maintenance [on\|off]`, `/pause [on\|off]` | Toggle global maintenance mode or pause new downloads |
 | `/setforcesub <@ch\|off>`, `/setlogchannel <id\|off>` | Configure force-subscribe channel(s) and download log mirroring |
-| `/backup`, `/exportcsv` | Download full JSON state backup or users CSV export |
+| `/backup`, `/exportcsv`, `/promo <code> <days>` | Download backups, export CSV, or create VIP promo codes |
+| `/setautopost <@ch\|id\|off>` | Mirror completed downloads to a Telegram channel |
 | `/vpn`, `/setvpn`, `/vpnauth <user> <pass>` | Manage Proton VPN (`.ovpn` / `.conf`) via Admin Panel (VPS/Docker with `NET_ADMIN`) |
 | `/vpnconnect`, `/vpndisconnect`, `/vpnip` | Connect/disconnect Proton VPN and check outbound IP |
 | `/proxy`, `/setproxy <url\|off>`, `/loadproxies [url]` | Manage active proxy or fetch/test/rotate proxies from a ProxyScrape list |
