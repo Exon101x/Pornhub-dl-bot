@@ -717,7 +717,7 @@ async def fast_upload_file(
     workers: int,
     global_slots: asyncio.Semaphore,
     progress_cb: Callable[[int, int], Any] | None = None,
-    stop_event: threading.Event | None = None,
+    stop_event: asyncio.Event | None = None,
 ) -> InputFile | InputFileBig:
     """Parallel 512 KB chunk MTProto uploader matching hqporner-dl-bot."""
     file_size = file_path.stat().st_size
@@ -895,9 +895,19 @@ class PornhubService:
 
     def set_proxy(self, proxy_url: str | None) -> None:
         """Hot-reload pornhub_api.Client with a new proxy URL (or None to disable)."""
+        old_client = getattr(self, "_client", None)
         self.cfg.proxy_url = proxy_url.strip() if proxy_url and proxy_url.strip() else None
         self._client = self._build_client()
         self.cache = MetadataCache(ttl_sec=self.cfg.meta_cache_ttl_sec)
+        if old_client is not None:
+            close_fn = getattr(old_client, "close", None) or getattr(old_client, "aclose", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if inspect.isawaitable(res):
+                        asyncio.get_running_loop().create_task(res)
+                except Exception:
+                    pass
 
     def _build_client(self) -> PHClient:
         rc_kwargs: dict[str, Any] = {}
@@ -1035,7 +1045,7 @@ class PornhubService:
         output_dir: Path,
         quality: str = "best",
         remux: bool = True,
-        stop_event: threading.Event | None = None,
+        stop_event: asyncio.Event | None = None,
         callback: Callable[[int, int | None], None] | None = None,
         thumbnail_bytes: bytes | None = None,
     ) -> Path:
@@ -1138,7 +1148,7 @@ class DownloadJob:
     title: str
     quality: str
     mode: str = "video"  # video | audio | clip
-    stop_event: threading.Event = field(default_factory=threading.Event)
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
     created_at: float = field(default_factory=time.monotonic)
 
@@ -1543,12 +1553,32 @@ class ProtonVPNManager:
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.STDOUT,
                     )
-                    await asyncio.sleep(2.5)
-                    if self._wireproxy_proc.returncode is not None:
+                    ready = False
+                    for _ in range(20):
+                        if self._wireproxy_proc.returncode is not None:
+                            break
+                        try:
+                            _, writer = await asyncio.wait_for(
+                                asyncio.open_connection("127.0.0.1", 25345),
+                                timeout=0.3,
+                            )
+                            writer.close()
+                            await writer.wait_closed()
+                            ready = True
+                            break
+                        except Exception:
+                            await asyncio.sleep(0.25)
+
+                    if self._wireproxy_proc.returncode is not None or not ready:
                         out = b""
-                        if self._wireproxy_proc.stdout:
+                        if self._wireproxy_proc.returncode is not None and self._wireproxy_proc.stdout:
                             out = await self._wireproxy_proc.stdout.read(2048)
-                        err = out.decode("utf-8", errors="ignore").strip()[-280:] or f"exit {self._wireproxy_proc.returncode}"
+                        if self._wireproxy_proc.returncode is None:
+                            self._wireproxy_proc.terminate()
+                        err = (
+                            out.decode("utf-8", errors="ignore").strip()[-280:]
+                            or "wireproxy failed to bind local port 25345 (check .conf syntax/keys)"
+                        )
                         self._wireproxy_proc = None
                         self._last_error = err
                         return False, f"wireproxy failed: {err}"
@@ -2112,7 +2142,7 @@ class PornhubBotApp:
     async def _with_proxy_retry(
         self,
         coro_factory: Callable[[], Any],
-        stop_event: threading.Event | None = None,
+        stop_event: asyncio.Event | None = None,
     ) -> Any:
         """Execute a Pornhub API operation and auto-rotate proxy on 403/ProxyError if enabled."""
         try:
@@ -2545,7 +2575,7 @@ class PornhubBotApp:
                 return
             status = await event.reply(f"🔎 <i>Searching for</i> <b>{escape(query)}</b>…", parse_mode="html")
             try:
-                hits = await self.ph.search(query, limit=self.cfg.max_fetch_results)
+                hits = await self._with_proxy_retry(lambda: self.ph.search(query, limit=self.cfg.max_fetch_results))
             except Exception as exc:
                 await self._safe_edit(status, f"⚠️ {escape(friendly_error(exc))}")
                 return
@@ -2920,6 +2950,8 @@ class PornhubBotApp:
                 await event.reply("⚠️ Could not download the attached config file.")
                 return
             try:
+                if self.vpn.is_connected:
+                    await self.vpn.disconnect()
                 kind, _ = self.vpn.save_config(fname, raw)
             except Exception as exc:
                 await event.reply(f"⚠️ {escape(str(exc))}", parse_mode="html")
@@ -3053,6 +3085,8 @@ class PornhubBotApp:
                         await event.reply("⚠️ Empty VPN configuration.")
                         return
                     try:
+                        if self.vpn.is_connected:
+                            await self.vpn.disconnect()
                         kind, _ = self.vpn.save_config(fname, raw)
                     except Exception as exc:
                         await event.reply(f"⚠️ {escape(str(exc))}", parse_mode="html")
@@ -3354,7 +3388,7 @@ class PornhubBotApp:
                 msg = await event.get_message()
                 await self._safe_edit(msg, f"🔎 <i>Searching for</i> <b>{escape(query)}</b>…")
                 try:
-                    hits = await self.ph.search(query, limit=self.cfg.max_fetch_results)
+                    hits = await self._with_proxy_retry(lambda: self.ph.search(query, limit=self.cfg.max_fetch_results))
                 except Exception as exc:
                     await self._safe_edit(msg, f"⚠️ {escape(friendly_error(exc))}", buttons=[[Button.inline("⬅️ Back", data=b"nav:discover")]])
                     return
@@ -3588,6 +3622,7 @@ class PornhubBotApp:
                 except Exception:
                     pass
         if last_exc is not None:
+            await self.vpn.disconnect()
             if health_srv:
                 health_srv.close()
                 await health_srv.wait_closed()
