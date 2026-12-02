@@ -1093,6 +1093,22 @@ def _safe_attr(obj: Any, *names: str, default: Any = None) -> Any:
     return default
 
 
+async def _resolve_attr(obj: Any, *names: str, default: Any = None) -> Any:
+    """Read an attribute, calling/awaiting it if it is a sync/async method or coroutine."""
+    for name in names:
+        try:
+            val = getattr(obj, name, None)
+            if callable(val):
+                val = val()
+            if inspect.isawaitable(val):
+                val = await val
+            if val is not None:
+                return val
+        except Exception:
+            continue
+    return default
+
+
 def _normalize_qualities(raw: Any) -> list[str]:
     if not raw:
         return []
@@ -1218,22 +1234,28 @@ class PornhubService:
             video = await self._client.get_video(url)
             await self._hydrate_video(video)
 
-        title = str(_safe_attr(video, "title", default="Untitled Video"))
-        duration = str(_safe_attr(video, "duration", "length", default="Unknown"))
-        views_raw = _safe_attr(video, "views", default="Unknown")
+        title = str(await _resolve_attr(video, "title", default="Untitled Video"))
+        duration = str(await _resolve_attr(video, "duration", "length", default="Unknown"))
+        views_raw = await _resolve_attr(video, "views", default="Unknown")
         views = f"{views_raw:,}" if isinstance(views_raw, int) else str(views_raw)
 
-        author_obj = _safe_attr(video, "author", "channel", "uploader")
+        author_obj = await _resolve_attr(video, "author", "channel", "uploader")
         if author_obj is not None and hasattr(author_obj, "name"):
-            author = str(author_obj.name)
+            author = str(await _resolve_attr(author_obj, "name", default="Unknown"))
         elif author_obj is not None:
             author = str(author_obj)
         else:
-            stars = _safe_attr(video, "pornstars", default=[])
-            author = ", ".join(getattr(p, "name", str(p)) for p in list(stars)[:3]) if stars else "Unknown"
+            stars = await _resolve_attr(video, "pornstars", default=[])
+            if stars:
+                star_names = []
+                for p in list(stars)[:3]:
+                    star_names.append(str(await _resolve_attr(p, "name", default=str(p))))
+                author = ", ".join(star_names)
+            else:
+                author = "Unknown"
 
-        thumb = _safe_attr(video, "image", "thumbnail", "thumbnail_url", "thumb")
-        raw_q = _safe_attr(video, "available_qualities", "video_qualities", "qualities", default=[])
+        thumb = await _resolve_attr(video, "image", "thumbnail", "thumbnail_url", "thumb")
+        raw_q = await _resolve_attr(video, "available_qualities", "video_qualities", "qualities", default=[])
         meta = VideoMeta(
             url=str(_safe_attr(video, "url", default=url)),
             title=title,
@@ -3135,6 +3157,78 @@ class PornhubBotApp:
             except Exception as exc:
                 logger.debug("Watchlist loop error: %s", exc)
 
+    async def _register_bot_commands(self) -> None:
+        """Automatically register Telegram slash-command menus for users and admins."""
+        user_cmds = [
+            tl_types.BotCommand(command="start", description="Open Home Dashboard"),
+            tl_types.BotCommand(command="search", description="Search videos (or just type in DM)"),
+            tl_types.BotCommand(command="video", description="Fetch video card & quality picker"),
+            tl_types.BotCommand(command="info", description="Show video metadata without downloading"),
+            tl_types.BotCommand(command="random", description="Pick a random trending video"),
+            tl_types.BotCommand(command="related", description="Find related videos"),
+            tl_types.BotCommand(command="audio", description="Extract MP3 audio from a video"),
+            tl_types.BotCommand(command="clip", description="Trim a clip: /clip start end url"),
+            tl_types.BotCommand(command="rename", description="Custom filename: /rename name | url"),
+            tl_types.BotCommand(command="playlist", description="Browse a Pornhub playlist URL"),
+            tl_types.BotCommand(command="channel", description="Browse a Pornhub channel URL"),
+            tl_types.BotCommand(command="model", description="Browse a pornstar/model URL"),
+            tl_types.BotCommand(command="follow", description="Follow creator/keyword for alerts"),
+            tl_types.BotCommand(command="unfollow", description="Unfollow from watchlist"),
+            tl_types.BotCommand(command="watchlist", description="View your followed creators"),
+            tl_types.BotCommand(command="favorites", description="View saved favorite videos"),
+            tl_types.BotCommand(command="history", description="View recent downloads"),
+            tl_types.BotCommand(command="settings", description="Quality, remux, caption & filter settings"),
+            tl_types.BotCommand(command="setthumb", description="Reply to a photo to set thumbnail"),
+            tl_types.BotCommand(command="clearthumb", description="Remove custom thumbnail"),
+            tl_types.BotCommand(command="setprefix", description="Set filename prefix"),
+            tl_types.BotCommand(command="setsuffix", description="Set filename suffix"),
+            tl_types.BotCommand(command="setwatermark", description="Set FFmpeg text watermark"),
+            tl_types.BotCommand(command="premium", description="VIP membership via Telegram Stars"),
+            tl_types.BotCommand(command="refer", description="Get referral link for free VIP"),
+            tl_types.BotCommand(command="redeem", description="Redeem a VIP promo code"),
+            tl_types.BotCommand(command="queue", description="Show active download queue"),
+            tl_types.BotCommand(command="profile", description="View your quota & stats"),
+            tl_types.BotCommand(command="cancel", description="Cancel your active downloads"),
+            tl_types.BotCommand(command="help", description="Show usage guide"),
+        ]
+        try:
+            await self.client(
+                tl_functions.bots.SetBotCommandsRequest(
+                    scope=tl_types.BotCommandScopeDefault(),
+                    lang_code="",
+                    commands=user_cmds,
+                )
+            )
+            logger.info("Registered %d default slash commands on Telegram.", len(user_cmds))
+        except Exception as exc:
+            logger.warning("Default SetBotCommandsRequest failed: %s", exc)
+
+        admin_only_cmds = [
+            tl_types.BotCommand(command="admin", description="[Admin] Open Admin Console"),
+            tl_types.BotCommand(command="vpn", description="[Admin] Proton / WireGuard VPN Manager"),
+            tl_types.BotCommand(command="setvpn", description="[Admin] Save .conf / .ovpn file"),
+            tl_types.BotCommand(command="proxy", description="[Admin] ProxyScrape & Proxy Manager"),
+            tl_types.BotCommand(command="loadproxies", description="[Admin] Fetch & test proxy list"),
+            tl_types.BotCommand(command="users", description="[Admin] List registered users"),
+            tl_types.BotCommand(command="promo", description="[Admin] Create promo: /promo code days"),
+            tl_types.BotCommand(command="broadcast", description="[Admin] Broadcast message to all users"),
+            tl_types.BotCommand(command="cancelall", description="[Admin] Cancel all active jobs"),
+            tl_types.BotCommand(command="backup", description="[Admin] Download JSON backup"),
+            tl_types.BotCommand(command="exportcsv", description="[Admin] Export users CSV"),
+        ]
+        for admin_id in self.cfg.admin_user_ids:
+            try:
+                peer = await self.client.get_input_entity(admin_id)
+                await self.client(
+                    tl_functions.bots.SetBotCommandsRequest(
+                        scope=tl_types.BotCommandScopePeer(peer=peer),
+                        lang_code="",
+                        commands=user_cmds + admin_only_cmds,
+                    )
+                )
+            except Exception:
+                pass
+
     def register_handlers(self) -> None:
         @self.client.on(events.NewMessage(pattern=r"^/start(?:\s+(.+))?$"))
         async def cmd_start(event: events.NewMessage.Event) -> None:
@@ -3430,6 +3524,28 @@ class PornhubBotApp:
                 pass
             await self._present_video_card(event, url)
 
+        @self.client.on(events.NewMessage(pattern=r"^/related(?:\s+(.+))?$"))
+        async def cmd_related(event: events.NewMessage.Event) -> None:
+            if not await self._check_access(event):
+                return
+            url = await self._extract_url_from_event(event, event.pattern_match.group(1))
+            if not url:
+                await event.reply("Usage: <code>/related &lt;pornhub_url&gt;</code>", parse_mode="html")
+                return
+            status = await event.reply("🔗 <i>Finding related videos…</i>", parse_mode="html")
+            try:
+                title, hits = await self._with_proxy_retry(lambda: self.ph.get_related_videos(url, limit=self.cfg.max_fetch_results))
+            except Exception as exc:
+                await self._safe_edit(status, f"⚠️ {escape(friendly_error(exc))}")
+                return
+            if not hits:
+                await self._safe_edit(status, "No related videos found.")
+                return
+            rec = self.storage.get_user(event.sender_id)
+            sid = self.state.put_search(title, hits)
+            txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)), dur_filter=str(rec.get("default_dur_filter", "all")))
+            await self._safe_edit(status, txt, buttons=btns)
+
         @self.client.on(events.NewMessage(pattern=r"^/audio(?:\s+(.+))?$"))
         async def cmd_audio(event: events.NewMessage.Event) -> None:
             if not await self._check_access(event):
@@ -3602,6 +3718,13 @@ class PornhubBotApp:
 
         def _admin_only(uid: int) -> bool:
             return self.storage.is_admin(uid)
+
+        @self.client.on(events.NewMessage(pattern=r"^/setcommands(?:\s|$)"))
+        async def cmd_setcommands(event: events.NewMessage.Event) -> None:
+            if not _admin_only(event.sender_id):
+                return
+            await self._register_bot_commands()
+            await event.reply("✅ Refreshed Telegram slash-command menus for users and admins.")
 
         @self.client.on(events.NewMessage(pattern=r"^/admin(?:\s|$)"))
         async def cmd_admin(event: events.NewMessage.Event) -> None:
@@ -4060,628 +4183,636 @@ class PornhubBotApp:
 
         @self.client.on(events.CallbackQuery)
         async def on_callback(event: events.CallbackQuery.Event) -> None:
-            data = event.data.decode("utf-8", errors="ignore")
-            if data == "buy:vip30":
-                await event.answer()
-                price = int(self.storage.data["settings"].get("star_price_30d", 100))
-                try:
-                    invoice = tl_types.InputMediaInvoice(
-                        title="VIP Membership (30 Days)",
-                        description="Unlimited daily downloads & zero cooldowns.",
-                        invoice=tl_types.Invoice(
-                            currency="XTR",
-                            prices=[tl_types.LabeledPrice(label="30-Day VIP", amount=price)],
-                        ),
-                        payload=b"vip_30d",
-                        provider="",
-                        provider_data=tl_types.DataJSON(data="{}"),
-                    )
-                    await self.client.send_file(event.chat_id, invoice)
-                except Exception as exc:
-                    await event.respond(f"⚠️ Could not create Stars invoice: {escape(str(exc))}", parse_mode="html")
-                return
-
-            if data == "close":
-                await event.answer()
-                try:
-                    await event.delete()
-                except Exception:
-                    pass
-                return
-
-            if not await self._check_access(event, is_command=False):
-                return
-
-            if data.startswith("nav:"):
-                section = data.split(":", 1)[1]
-                await event.answer()
-                rec = self.storage.get_user(event.sender_id)
-                back_row = [[Button.inline("⬅️ Home", data=b"nav:home"), Button.inline("✖ Close", data=b"close")]]
-                msg = await event.get_message()
-                if section == "home":
-                    txt, btns = self._home_view(event.sender_id)
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif section == "discover":
-                    txt, btns = self._discover_view(event.sender_id)
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif section == "settings":
-                    txt, btns = self._settings_text_and_buttons(rec)
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif section == "profile":
-                    role = "Admin" if self.storage.is_admin(event.sender_id) else ("VIP" if self.storage.is_vip(event.sender_id) else "Standard")
-                    stats = self.storage.data["stats"]
-                    await self._safe_edit(
-                        msg,
-                        f"📊 <b>Profile &amp; Stats</b>\n<blockquote>"
-                        f"🆔 <b>User ID:</b> <code>{event.sender_id}</code> ({role})\n"
-                        f"⬇️ <b>Your Downloads:</b> {rec['downloads_today']} today / {rec['downloads_total']} total\n"
-                        f"🌐 <b>Server Total:</b> {stats['total_downloads']} ({format_bytes(stats['total_bytes'])})\n"
-                        f"💾 <b>Backend:</b> <code>{self.storage.mode}</code></blockquote>",
-                        buttons=back_row,
-                    )
-                elif section == "favs":
-                    favs = rec.get("favorites", [])[:5]
-                    if not favs:
-                        await self._safe_edit(msg, "❤️ <b>Favorites</b>\n<blockquote>No favorites yet.</blockquote>", buttons=back_row)
-                    else:
-                        lines = ["❤️ <b>Favorites (Tap to open)</b>\n<blockquote>"]
-                        pick_row = []
-                        for idx, f in enumerate(favs, start=1):
-                            lines.append(f"<b>{idx}.</b> {escape(f['title'][:60])}")
-                            pick_row.append(Button.inline(str(idx), data=f"pick:{self.state.put_url(f['url'])}".encode()))
-                        lines.append("</blockquote>")
-                        btns = [pick_row, [Button.inline("🗑 Clear Favorites", data=b"clr:favs")], back_row[0]]
-                        await self._safe_edit(msg, "\n".join(lines), buttons=btns)
-                elif section == "hist":
-                    hist = rec.get("history", [])[:5]
-                    if not hist:
-                        await self._safe_edit(msg, "🕘 <b>Recent Downloads</b>\n<blockquote>No history yet.</blockquote>", buttons=back_row)
-                    else:
-                        lines = ["🕘 <b>Recent Downloads (Tap to reopen)</b>\n<blockquote>"]
-                        pick_row = []
-                        for idx, h in enumerate(hist, start=1):
-                            lines.append(f"<b>{idx}.</b> {escape(h['title'][:55])} (<code>{escape(h.get('quality', ''))}</code>)")
-                            pick_row.append(Button.inline(str(idx), data=f"pick:{self.state.put_url(h['url'])}".encode()))
-                        lines.append("</blockquote>")
-                        btns = [pick_row, [Button.inline("🗑 Clear History", data=b"clr:hist")], back_row[0]]
-                        await self._safe_edit(msg, "\n".join(lines), buttons=btns)
-                elif section == "queue":
-                    jobs = list(self.state.jobs.values())
-                    body = "\n".join(f"• <code>{j.job_id}</code> [{escape(j.quality)}] — {escape(j.title[:50])}" for j in jobs[:10]) or "Queue is empty."
-                    await self._safe_edit(msg, f"📋 <b>Active Queue ({len(jobs)}/{self.cfg.max_queue_size})</b>\n<blockquote>{body}</blockquote>", buttons=back_row)
-                elif section == "help":
-                    await self._safe_edit(
-                        msg,
-                        "📖 <b>Quick Help</b>\n<blockquote>"
-                        "• Paste any Pornhub video link to download up to 2 GB.\n"
-                        "• <code>/search &lt;query&gt;</code> or inline <code>@BotUsername query</code>\n"
-                        "• <code>/audio &lt;url&gt;</code> • <code>/clip &lt;start&gt; &lt;end&gt; &lt;url&gt;</code> • <code>/rename name | url</code>\n"
-                        "• Reply to a photo with <code>/setthumb</code> for custom thumbnails.</blockquote>",
-                        buttons=back_row,
-                    )
-                elif section == "admin" and self.storage.is_admin(event.sender_id):
-                    txt, btns = self._admin_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif section == "adm_users" and self.storage.is_admin(event.sender_id):
-                    txt, btns = self._admin_users_view(0)
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif section == "vpn" and self.storage.is_admin(event.sender_id):
-                    txt, btns = self._vpn_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif section == "proxy" and self.storage.is_admin(event.sender_id):
-                    txt, btns = self._proxy_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                return
-
-            if data.startswith("px:"):
-                if not self.storage.is_admin(event.sender_id):
-                    await event.answer("Admin only.", alert=True)
-                    return
-                action = data.split(":", 1)[1]
-                msg = await event.get_message()
-                if action == "fetch":
-                    list_url = self.storage.data["settings"].get("proxy_list_url", "").strip() or (self.cfg.proxy_list_url or "")
-                    if not list_url:
-                        await event.answer("Set a list URL first with /loadproxies <url>.", alert=True)
-                        return
-                    await event.answer("Fetching & testing proxies…")
-                    await self._safe_edit(msg, "🔄 <i>Fetching and testing proxies…</i>")
+            try:
+                data = event.data.decode("utf-8", errors="ignore")
+                if data == "buy:vip30":
+                    await event.answer()
+                    price = int(self.storage.data["settings"].get("star_price_30d", 100))
                     try:
-                        working = await self.proxy_pool.fetch_and_test_pornhub(list_url)
+                        invoice = tl_types.InputMediaInvoice(
+                            title="VIP Membership (30 Days)",
+                            description="Unlimited daily downloads & zero cooldowns.",
+                            invoice=tl_types.Invoice(
+                                currency="XTR",
+                                prices=[tl_types.LabeledPrice(label="30-Day VIP", amount=price)],
+                            ),
+                            payload=b"vip_30d",
+                            provider="",
+                            provider_data=tl_types.DataJSON(data="{}"),
+                        )
+                        await self.client.send_file(event.chat_id, invoice)
                     except Exception as exc:
-                        txt, btns = self._proxy_view()
-                        await self._safe_edit(msg, f"⚠️ {escape(str(exc))}\n\n" + txt, buttons=btns)
-                        return
-                    best = self.proxy_pool.current()
-                    if best:
-                        self.storage.data["settings"]["proxy_url"] = best
-                        self.storage.save()
-                        self.ph.set_proxy(best)
-                    txt, btns = self._proxy_view()
-                    await self._safe_edit(msg, f"✅ Tested pool: {len(working)} working proxy(s).\n\n" + txt, buttons=btns)
-                elif action == "next":
-                    nxt = self.proxy_pool.next_proxy()
-                    if not nxt:
-                        await event.answer("No tested proxies in pool. Tap Fetch & Test List first.", alert=True)
-                        return
-                    self.storage.data["settings"]["proxy_url"] = nxt
-                    self.storage.save()
-                    self.ph.set_proxy(nxt)
-                    await event.answer("Switched to next proxy.")
-                    txt, btns = self._proxy_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif action == "prompt_set":
-                    self.state.awaiting_input[event.sender_id] = "px_set"
+                        await event.respond(f"⚠️ Could not create Stars invoice: {escape(str(exc))}", parse_mode="html")
+                    return
+
+                if data == "close":
                     await event.answer()
-                    await self._safe_edit(
-                        msg,
-                        "➕ <b>Set Proxy URL</b>\n<blockquote>Send <code>http://ip:port</code>, <code>socks5://user:pass@host:port</code>, or <code>off</code>.</blockquote>",
-                        buttons=[[Button.inline("❌ Cancel", data=b"px:cancel_input"), Button.inline("⬅️ Back", data=b"nav:proxy")]],
-                    )
-                elif action == "prompt_list":
-                    self.state.awaiting_input[event.sender_id] = "px_list"
-                    await event.answer()
-                    await self._safe_edit(
-                        msg,
-                        "🔗 <b>Set Proxy List URL</b>\n<blockquote>Send a ProxyScrape or plain-text proxy list URL (<code>https://...</code>).</blockquote>",
-                        buttons=[[Button.inline("❌ Cancel", data=b"px:cancel_input"), Button.inline("⬅️ Back", data=b"nav:proxy")]],
-                    )
-                elif action == "cancel_input":
-                    self.state.awaiting_input.pop(event.sender_id, None)
-                    await event.answer("Cancelled.")
-                    txt, btns = self._proxy_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif action == "autorotate":
-                    cur = bool(self.storage.data["settings"].get("auto_rotate_proxy", True))
-                    self.storage.data["settings"]["auto_rotate_proxy"] = not cur
-                    self.storage.save()
-                    await event.answer(f"Auto-rotate {'enabled' if not cur else 'disabled'}.")
-                    txt, btns = self._proxy_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif action == "off":
-                    self.storage.data["settings"]["proxy_url"] = ""
-                    self.storage.save()
-                    self.ph.set_proxy(None)
-                    await event.answer("Proxy disabled.")
-                    txt, btns = self._proxy_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                return
-
-            if data.startswith("vpn:"):
-                if not self.storage.is_admin(event.sender_id):
-                    await event.answer("Admin only.", alert=True)
-                    return
-                action = data.split(":", 1)[1]
-                msg = await event.get_message()
-                if action == "connect":
-                    await event.answer("Connecting Proton VPN…")
-                    await self._safe_edit(msg, "🔌 <i>Connecting Proton VPN…</i>")
-                    ok, info = await self.vpn.connect()
-                    if ok and self.vpn.local_proxy_url:
-                        self.ph.set_proxy(self.vpn.local_proxy_url)
-                    ip = await self.vpn.check_public_ip() if ok else None
-                    txt, btns = self._vpn_view(public_ip=ip)
-                    await self._safe_edit(msg, f"{'✅' if ok else '⚠️'} {escape(info)}\n\n" + txt, buttons=btns)
-                elif action == "disconnect":
-                    await event.answer("Disconnecting…")
-                    was_local = bool(self.vpn.local_proxy_url)
-                    _, info = await self.vpn.disconnect()
-                    if was_local:
-                        self.ph.set_proxy(self.storage.data["settings"].get("proxy_url") or None)
-                    txt, btns = self._vpn_view()
-                    await self._safe_edit(msg, f"🔴 {escape(info)}\n\n" + txt, buttons=btns)
-                elif action == "ip":
-                    await event.answer("Checking outbound IP…")
-                    ip = await self.vpn.check_public_ip()
-                    txt, btns = self._vpn_view(public_ip=ip)
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif action == "prompt_upload":
-                    self.state.awaiting_input[event.sender_id] = "vpn_config"
-                    await event.answer()
-                    await self._safe_edit(
-                        msg,
-                        "📤 <b>Upload or Paste VPN Config</b>\n"
-                        "<blockquote>Send any <code>.conf</code> (WireGuard) or <code>.ovpn</code> (OpenVPN) file in this chat, "
-                        "or paste the config text directly.</blockquote>",
-                        buttons=[[Button.inline("❌ Cancel", data=b"vpn:cancel_input"), Button.inline("⬅️ Back", data=b"nav:vpn")]],
-                    )
-                elif action == "prompt_auth":
-                    self.state.awaiting_input[event.sender_id] = "vpn_auth"
-                    await event.answer()
-                    await self._safe_edit(
-                        msg,
-                        "🔑 <b>Set OpenVPN Credentials</b>\n"
-                        "<blockquote>Send <code>username password</code> in one message (auto-deleted for privacy).</blockquote>",
-                        buttons=[[Button.inline("❌ Cancel", data=b"vpn:cancel_input"), Button.inline("⬅️ Back", data=b"nav:vpn")]],
-                    )
-                elif action == "cancel_input":
-                    self.state.awaiting_input.pop(event.sender_id, None)
-                    await event.answer("Cancelled.")
-                    txt, btns = self._vpn_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif action == "autoconnect":
-                    cur = bool(self.storage.data["settings"].get("vpn_autoconnect", False))
-                    self.storage.data["settings"]["vpn_autoconnect"] = not cur
-                    self.storage.save()
-                    await event.answer(f"Boot auto-connect {'ON' if not cur else 'OFF'}.")
-                    txt, btns = self._vpn_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif action == "clear":
-                    await self.vpn.clear_config()
-                    await event.answer("VPN config cleared.")
-                    txt, btns = self._vpn_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                return
-
-            if data.startswith("qcat:"):
-                query = data.split(":", 1)[1].strip()
-                await event.answer(f"Searching {query}…")
-                msg = await event.get_message()
-                await self._safe_edit(msg, f"🔎 <i>Searching for</i> <b>{escape(query)}</b>…")
-                try:
-                    hits = await self._with_proxy_retry(lambda: self.ph.search(query, limit=self.cfg.max_fetch_results))
-                except Exception as exc:
-                    await self._safe_edit(msg, f"⚠️ {escape(friendly_error(exc))}", buttons=[[Button.inline("⬅️ Back", data=b"nav:discover")]])
-                    return
-                if not hits:
-                    await self._safe_edit(msg, f"No results found for <b>{escape(query)}</b>.", buttons=[[Button.inline("⬅️ Back", data=b"nav:discover")]])
-                    return
-                rec = self.storage.get_user(event.sender_id)
-                sid = self.state.put_search(query, hits)
-                txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)))
-                await self._safe_edit(msg, txt, buttons=btns)
-                return
-
-            if data.startswith("adm:"):
-                if not self.storage.is_admin(event.sender_id):
-                    await event.answer("Admin only.", alert=True)
-                    return
-                action = data.split(":", 1)[1]
-                msg = await event.get_message()
-                if action == "maint":
-                    self.storage.data["settings"]["maintenance"] = not self.storage.data["settings"].get("maintenance", False)
-                    self.storage.save()
-                    await event.answer("Maintenance toggled.")
-                    txt, btns = self._admin_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif action == "pause":
-                    self.storage.data["settings"]["paused"] = not self.storage.data["settings"].get("paused", False)
-                    self.storage.save()
-                    await event.answer("Pause mode toggled.")
-                    txt, btns = self._admin_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif action == "cancelall":
-                    n = self.state.cancel_all()
-                    await event.answer(f"Cancelled {n} job(s).", alert=True)
-                    txt, btns = self._admin_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif action == "backup":
-                    await event.answer("Sending JSON backup…")
-                    raw = json.dumps(self.storage.data, ensure_ascii=False, indent=2).encode("utf-8")
-                    bio = io.BytesIO(raw)
-                    bio.name = f"pornhub_bot_backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.json"
-                    await self.client.send_file(event.chat_id, bio, caption="💾 JSON state backup")
-                elif action == "clrcache":
-                    count = len(self.storage.data.get("media_cache", {}))
-                    self.storage.data["media_cache"] = {}
-                    self.storage.save()
-                    await event.answer(f"Cleared {count} cached file(s).", alert=True)
-                    txt, btns = self._admin_view()
-                    await self._safe_edit(msg, txt, buttons=btns)
-                elif action == "csv":
-                    await event.answer("Sending CSV export…")
-                    bio = io.BytesIO(self.storage.export_users_csv())
-                    bio.name = f"pornhub_bot_users_{datetime.now(timezone.utc).strftime('%Y%m%d')}.csv"
-                    await self.client.send_file(event.chat_id, bio, caption="📊 Users CSV export")
-                return
-
-            if data.startswith("sp:"):
-                parts = data.split(":")
-                sid, page_s = parts[1], parts[2]
-                sort_by = parts[3] if len(parts) > 3 else "def"
-                dur_filter = parts[4] if len(parts) > 4 else "all"
-                rec = self.storage.get_user(event.sender_id)
-                txt, btns = self._search_page_view(sid, int(page_s), int(rec.get("page_size", self.cfg.page_size)), sort_by=sort_by, dur_filter=dur_filter)
-                await event.answer()
-                await self._safe_edit(await event.get_message(), txt, buttons=btns)
-                return
-
-            if data.startswith("sf:"):
-                parts = data.split(":")
-                sid, sort_by = parts[1], parts[2]
-                dur_filter = parts[3] if len(parts) > 3 else "all"
-                rec = self.storage.get_user(event.sender_id)
-                txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)), sort_by=sort_by, dur_filter=dur_filter)
-                await event.answer(f"Sorted: {sort_by}")
-                await self._safe_edit(await event.get_message(), txt, buttons=btns)
-                return
-
-            if data.startswith("sd:"):
-                parts = data.split(":")
-                sid, dur_filter = parts[1], parts[2]
-                sort_by = parts[3] if len(parts) > 3 else "def"
-                rec = self.storage.get_user(event.sender_id)
-                txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)), sort_by=sort_by, dur_filter=dur_filter)
-                await event.answer(f"Filter: {dur_filter}")
-                await self._safe_edit(await event.get_message(), txt, buttons=btns)
-                return
-
-            if data.startswith("rel:"):
-                tok = data.split(":", 1)[1]
-                url = self.state.get_url(tok)
-                if not url:
-                    await event.answer("Link expired. Send the URL again.", alert=True)
-                    return
-                await event.answer("Finding related videos…")
-                status = await event.respond("🔗 <i>Finding related videos…</i>", parse_mode="html")
-                try:
-                    title, hits = await self._with_proxy_retry(lambda: self.ph.get_related_videos(url, limit=self.cfg.max_fetch_results))
-                except Exception as exc:
-                    await self._safe_edit(status, f"⚠️ {escape(friendly_error(exc))}")
-                    return
-                if not hits:
-                    await self._safe_edit(status, "No related videos found.")
-                    return
-                rec = self.storage.get_user(event.sender_id)
-                sid = self.state.put_search(title, hits)
-                txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)), dur_filter=str(rec.get("default_dur_filter", "all")))
-                await self._safe_edit(status, txt, buttons=btns)
-                return
-
-            if data.startswith("prev:") or data.startswith("grid:"):
-                kind_cb, tok = data.split(":", 1)
-                url = self.state.get_url(tok)
-                if not url:
-                    await event.answer("Link expired. Send the URL again.", alert=True)
-                    return
-                await event.answer("Generating preview…" if kind_cb == "prev" else "Generating 3x3 grid…")
-                status = await event.respond("🎞 <i>Preparing preview…</i>", parse_mode="html")
-                base_dir = self.cfg.download_dir or Path(tempfile.gettempdir())
-                work_dir = base_dir / f"phdl_prev_{secrets.token_hex(4)}"
-                work_dir.mkdir(parents=True, exist_ok=True)
-                try:
-                    meta = await self._with_proxy_retry(lambda: self.ph.get_metadata(url))
-                    vid_path = await self._with_proxy_retry(
-                        lambda: self.ph.download(meta.raw_video, work_dir, quality="worst", remux=True)
-                    )
-                    if kind_cb == "prev":
-                        out_p = await generate_preview_clip(vid_path, work_dir / "preview.mp4", self.cfg.ffmpeg_path)
-                        probe = await probe_video(out_p)
-                        await self.client.send_file(
-                            event.chat_id,
-                            file=str(out_p),
-                            caption=f"🎞 <b>5s Preview:</b> {escape(meta.title[:70])}",
-                            parse_mode="html",
-                            attributes=[DocumentAttributeVideo(duration=probe.duration or 5, w=probe.width or 480, h=probe.height or 270, supports_streaming=True)],
-                            supports_streaming=True,
-                        )
-                    else:
-                        out_p = await generate_contact_sheet(vid_path, work_dir / "grid.jpg", self.cfg.ffmpeg_path)
-                        await self.client.send_file(
-                            event.chat_id,
-                            file=str(out_p),
-                            caption=f"🖼 <b>3×3 Contact Sheet:</b> {escape(meta.title[:70])}",
-                            parse_mode="html",
-                        )
                     try:
-                        await status.delete()
+                        await event.delete()
                     except Exception:
                         pass
-                except Exception as exc:
-                    await self._safe_edit(status, f"⚠️ {escape(friendly_error(exc))}")
-                finally:
-                    shutil.rmtree(work_dir, ignore_errors=True)
-                return
+                    return
 
-            if data.startswith("fol:"):
-                tok = data.split(":", 1)[1]
-                url = self.state.get_url(tok)
-                cached = self.ph.cache.get(url) if url else None
-                author = cached.author if cached and cached.author != "Unknown" else None
-                if not author:
-                    await event.answer("Creator unavailable for this video.", alert=True)
+                if not await self._check_access(event, is_command=False):
                     return
-                rec = self.storage.get_user(event.sender_id)
-                wl = list(rec.get("watchlist", []))
-                if any(w.get("query", "").lower() == author.lower() for w in wl):
-                    await event.answer(f"Already following {author}.")
-                    return
-                wl.append({"name": author[:50], "query": author[:60], "last_url": url or ""})
-                rec["watchlist"] = wl[:15]
-                self.storage.save()
-                await event.answer(f"⭐ Following {author}!")
-                return
 
-            if data.startswith("colb:"):
-                sid = data.split(":", 1)[1]
-                sess = self.state.get_search(sid)
-                if not sess:
-                    await event.answer("Collection expired.", alert=True)
-                    return
-                _, hits = sess
-                rec = self.storage.get_user(event.sender_id)
-                q = rec["default_quality"] if rec["default_quality"] != "ask" else "720p"
-                await event.answer("Queueing top 5 videos…")
-                for hit in hits[:5]:
-                    st = await event.respond(f"⏳ <i>Queued</i> {escape(hit.title[:55])} (<code>{escape(q)}</code>)…", parse_mode="html")
-                    await self._enqueue_job(st, event.sender_id, event.chat_id, hit.url, quality=q)
-                return
-
-            if data.startswith("cre:"):
-                tok = data.split(":", 1)[1]
-                url = self.state.get_url(tok)
-                cached = self.ph.cache.get(url) if url else None
-                author = cached.author if cached and cached.author != "Unknown" else None
-                if not author:
-                    await event.answer("Creator info unavailable for this video.", alert=True)
-                    return
-                await event.answer(f"Searching {author}…")
-                status = await event.respond(f"👤 <i>Searching videos by</i> <b>{escape(author)}</b>…", parse_mode="html")
-                try:
-                    hits = await self._with_proxy_retry(lambda: self.ph.search(author, limit=self.cfg.max_fetch_results))
-                except Exception as exc:
-                    await self._safe_edit(status, f"⚠️ {escape(friendly_error(exc))}")
-                    return
-                if not hits:
-                    await self._safe_edit(status, f"No videos found for <b>{escape(author)}</b>.")
-                    return
-                rec = self.storage.get_user(event.sender_id)
-                sid = self.state.put_search(author, hits)
-                txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)))
-                await self._safe_edit(status, txt, buttons=btns)
-                return
-
-            if data.startswith("clr:"):
-                target = data.split(":", 1)[1]
-                rec = self.storage.get_user(event.sender_id)
-                if target == "favs":
-                    rec["favorites"] = []
-                    await event.answer("Favorites cleared.")
-                elif target == "hist":
-                    rec["history"] = []
-                    await event.answer("History cleared.")
-                self.storage.save()
-                await self._safe_edit(await event.get_message(), "🗑 Cleared.", buttons=[[Button.inline("⬅️ Home", data=b"nav:home"), Button.inline("✖ Close", data=b"close")]])
-                return
-
-            if data.startswith("admu:"):
-                if not self.storage.is_admin(event.sender_id):
-                    await event.answer("Admin only.", alert=True)
-                    return
-                parts = data.split(":")
-                act = parts[1]
-                msg = await event.get_message()
-                if act == "page":
-                    txt, btns = self._admin_users_view(int(parts[2]))
+                if data.startswith("nav:"):
+                    section = data.split(":", 1)[1]
                     await event.answer()
+                    rec = self.storage.get_user(event.sender_id)
+                    back_row = [[Button.inline("⬅️ Home", data=b"nav:home"), Button.inline("✖ Close", data=b"close")]]
+                    msg = await event.get_message()
+                    if section == "home":
+                        txt, btns = self._home_view(event.sender_id)
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif section == "discover":
+                        txt, btns = self._discover_view(event.sender_id)
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif section == "settings":
+                        txt, btns = self._settings_text_and_buttons(rec)
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif section == "profile":
+                        role = "Admin" if self.storage.is_admin(event.sender_id) else ("VIP" if self.storage.is_vip(event.sender_id) else "Standard")
+                        stats = self.storage.data["stats"]
+                        await self._safe_edit(
+                            msg,
+                            f"📊 <b>Profile &amp; Stats</b>\n<blockquote>"
+                            f"🆔 <b>User ID:</b> <code>{event.sender_id}</code> ({role})\n"
+                            f"⬇️ <b>Your Downloads:</b> {rec['downloads_today']} today / {rec['downloads_total']} total\n"
+                            f"🌐 <b>Server Total:</b> {stats['total_downloads']} ({format_bytes(stats['total_bytes'])})\n"
+                            f"💾 <b>Backend:</b> <code>{self.storage.mode}</code></blockquote>",
+                            buttons=back_row,
+                        )
+                    elif section == "favs":
+                        favs = rec.get("favorites", [])[:5]
+                        if not favs:
+                            await self._safe_edit(msg, "❤️ <b>Favorites</b>\n<blockquote>No favorites yet.</blockquote>", buttons=back_row)
+                        else:
+                            lines = ["❤️ <b>Favorites (Tap to open)</b>\n<blockquote>"]
+                            pick_row = []
+                            for idx, f in enumerate(favs, start=1):
+                                lines.append(f"<b>{idx}.</b> {escape(f['title'][:60])}")
+                                pick_row.append(Button.inline(str(idx), data=f"pick:{self.state.put_url(f['url'])}".encode()))
+                            lines.append("</blockquote>")
+                            btns = [pick_row, [Button.inline("🗑 Clear Favorites", data=b"clr:favs")], back_row[0]]
+                            await self._safe_edit(msg, "\n".join(lines), buttons=btns)
+                    elif section == "hist":
+                        hist = rec.get("history", [])[:5]
+                        if not hist:
+                            await self._safe_edit(msg, "🕘 <b>Recent Downloads</b>\n<blockquote>No history yet.</blockquote>", buttons=back_row)
+                        else:
+                            lines = ["🕘 <b>Recent Downloads (Tap to reopen)</b>\n<blockquote>"]
+                            pick_row = []
+                            for idx, h in enumerate(hist, start=1):
+                                lines.append(f"<b>{idx}.</b> {escape(h['title'][:55])} (<code>{escape(h.get('quality', ''))}</code>)")
+                                pick_row.append(Button.inline(str(idx), data=f"pick:{self.state.put_url(h['url'])}".encode()))
+                            lines.append("</blockquote>")
+                            btns = [pick_row, [Button.inline("🗑 Clear History", data=b"clr:hist")], back_row[0]]
+                            await self._safe_edit(msg, "\n".join(lines), buttons=btns)
+                    elif section == "queue":
+                        jobs = list(self.state.jobs.values())
+                        body = "\n".join(f"• <code>{j.job_id}</code> [{escape(j.quality)}] — {escape(j.title[:50])}" for j in jobs[:10]) or "Queue is empty."
+                        await self._safe_edit(msg, f"📋 <b>Active Queue ({len(jobs)}/{self.cfg.max_queue_size})</b>\n<blockquote>{body}</blockquote>", buttons=back_row)
+                    elif section == "help":
+                        await self._safe_edit(
+                            msg,
+                            "📖 <b>Quick Help</b>\n<blockquote>"
+                            "• Paste any Pornhub video link to download up to 2 GB.\n"
+                            "• <code>/search &lt;query&gt;</code> or inline <code>@BotUsername query</code>\n"
+                            "• <code>/audio &lt;url&gt;</code> • <code>/clip &lt;start&gt; &lt;end&gt; &lt;url&gt;</code> • <code>/rename name | url</code>\n"
+                            "• Reply to a photo with <code>/setthumb</code> for custom thumbnails.</blockquote>",
+                            buttons=back_row,
+                        )
+                    elif section == "admin" and self.storage.is_admin(event.sender_id):
+                        txt, btns = self._admin_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif section == "adm_users" and self.storage.is_admin(event.sender_id):
+                        txt, btns = self._admin_users_view(0)
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif section == "vpn" and self.storage.is_admin(event.sender_id):
+                        txt, btns = self._vpn_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif section == "proxy" and self.storage.is_admin(event.sender_id):
+                        txt, btns = self._proxy_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    return
+
+                if data.startswith("px:"):
+                    if not self.storage.is_admin(event.sender_id):
+                        await event.answer("Admin only.", alert=True)
+                        return
+                    action = data.split(":", 1)[1]
+                    msg = await event.get_message()
+                    if action == "fetch":
+                        list_url = self.storage.data["settings"].get("proxy_list_url", "").strip() or (self.cfg.proxy_list_url or "")
+                        if not list_url:
+                            await event.answer("Set a list URL first with /loadproxies <url>.", alert=True)
+                            return
+                        await event.answer("Fetching & testing proxies…")
+                        await self._safe_edit(msg, "🔄 <i>Fetching and testing proxies…</i>")
+                        try:
+                            working = await self.proxy_pool.fetch_and_test_pornhub(list_url)
+                        except Exception as exc:
+                            txt, btns = self._proxy_view()
+                            await self._safe_edit(msg, f"⚠️ {escape(str(exc))}\n\n" + txt, buttons=btns)
+                            return
+                        best = self.proxy_pool.current()
+                        if best:
+                            self.storage.data["settings"]["proxy_url"] = best
+                            self.storage.save()
+                            self.ph.set_proxy(best)
+                        txt, btns = self._proxy_view()
+                        await self._safe_edit(msg, f"✅ Tested pool: {len(working)} working proxy(s).\n\n" + txt, buttons=btns)
+                    elif action == "next":
+                        nxt = self.proxy_pool.next_proxy()
+                        if not nxt:
+                            await event.answer("No tested proxies in pool. Tap Fetch & Test List first.", alert=True)
+                            return
+                        self.storage.data["settings"]["proxy_url"] = nxt
+                        self.storage.save()
+                        self.ph.set_proxy(nxt)
+                        await event.answer("Switched to next proxy.")
+                        txt, btns = self._proxy_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif action == "prompt_set":
+                        self.state.awaiting_input[event.sender_id] = "px_set"
+                        await event.answer()
+                        await self._safe_edit(
+                            msg,
+                            "➕ <b>Set Proxy URL</b>\n<blockquote>Send <code>http://ip:port</code>, <code>socks5://user:pass@host:port</code>, or <code>off</code>.</blockquote>",
+                            buttons=[[Button.inline("❌ Cancel", data=b"px:cancel_input"), Button.inline("⬅️ Back", data=b"nav:proxy")]],
+                        )
+                    elif action == "prompt_list":
+                        self.state.awaiting_input[event.sender_id] = "px_list"
+                        await event.answer()
+                        await self._safe_edit(
+                            msg,
+                            "🔗 <b>Set Proxy List URL</b>\n<blockquote>Send a ProxyScrape or plain-text proxy list URL (<code>https://...</code>).</blockquote>",
+                            buttons=[[Button.inline("❌ Cancel", data=b"px:cancel_input"), Button.inline("⬅️ Back", data=b"nav:proxy")]],
+                        )
+                    elif action == "cancel_input":
+                        self.state.awaiting_input.pop(event.sender_id, None)
+                        await event.answer("Cancelled.")
+                        txt, btns = self._proxy_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif action == "autorotate":
+                        cur = bool(self.storage.data["settings"].get("auto_rotate_proxy", True))
+                        self.storage.data["settings"]["auto_rotate_proxy"] = not cur
+                        self.storage.save()
+                        await event.answer(f"Auto-rotate {'enabled' if not cur else 'disabled'}.")
+                        txt, btns = self._proxy_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif action == "off":
+                        self.storage.data["settings"]["proxy_url"] = ""
+                        self.storage.save()
+                        self.ph.set_proxy(None)
+                        await event.answer("Proxy disabled.")
+                        txt, btns = self._proxy_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    return
+
+                if data.startswith("vpn:"):
+                    if not self.storage.is_admin(event.sender_id):
+                        await event.answer("Admin only.", alert=True)
+                        return
+                    action = data.split(":", 1)[1]
+                    msg = await event.get_message()
+                    if action == "connect":
+                        await event.answer("Connecting Proton VPN…")
+                        await self._safe_edit(msg, "🔌 <i>Connecting Proton VPN…</i>")
+                        ok, info = await self.vpn.connect()
+                        if ok and self.vpn.local_proxy_url:
+                            self.ph.set_proxy(self.vpn.local_proxy_url)
+                        ip = await self.vpn.check_public_ip() if ok else None
+                        txt, btns = self._vpn_view(public_ip=ip)
+                        await self._safe_edit(msg, f"{'✅' if ok else '⚠️'} {escape(info)}\n\n" + txt, buttons=btns)
+                    elif action == "disconnect":
+                        await event.answer("Disconnecting…")
+                        was_local = bool(self.vpn.local_proxy_url)
+                        _, info = await self.vpn.disconnect()
+                        if was_local:
+                            self.ph.set_proxy(self.storage.data["settings"].get("proxy_url") or None)
+                        txt, btns = self._vpn_view()
+                        await self._safe_edit(msg, f"🔴 {escape(info)}\n\n" + txt, buttons=btns)
+                    elif action == "ip":
+                        await event.answer("Checking outbound IP…")
+                        ip = await self.vpn.check_public_ip()
+                        txt, btns = self._vpn_view(public_ip=ip)
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif action == "prompt_upload":
+                        self.state.awaiting_input[event.sender_id] = "vpn_config"
+                        await event.answer()
+                        await self._safe_edit(
+                            msg,
+                            "📤 <b>Upload or Paste VPN Config</b>\n"
+                            "<blockquote>Send any <code>.conf</code> (WireGuard) or <code>.ovpn</code> (OpenVPN) file in this chat, "
+                            "or paste the config text directly.</blockquote>",
+                            buttons=[[Button.inline("❌ Cancel", data=b"vpn:cancel_input"), Button.inline("⬅️ Back", data=b"nav:vpn")]],
+                        )
+                    elif action == "prompt_auth":
+                        self.state.awaiting_input[event.sender_id] = "vpn_auth"
+                        await event.answer()
+                        await self._safe_edit(
+                            msg,
+                            "🔑 <b>Set OpenVPN Credentials</b>\n"
+                            "<blockquote>Send <code>username password</code> in one message (auto-deleted for privacy).</blockquote>",
+                            buttons=[[Button.inline("❌ Cancel", data=b"vpn:cancel_input"), Button.inline("⬅️ Back", data=b"nav:vpn")]],
+                        )
+                    elif action == "cancel_input":
+                        self.state.awaiting_input.pop(event.sender_id, None)
+                        await event.answer("Cancelled.")
+                        txt, btns = self._vpn_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif action == "autoconnect":
+                        cur = bool(self.storage.data["settings"].get("vpn_autoconnect", False))
+                        self.storage.data["settings"]["vpn_autoconnect"] = not cur
+                        self.storage.save()
+                        await event.answer(f"Boot auto-connect {'ON' if not cur else 'OFF'}.")
+                        txt, btns = self._vpn_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif action == "clear":
+                        await self.vpn.clear_config()
+                        await event.answer("VPN config cleared.")
+                        txt, btns = self._vpn_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    return
+
+                if data.startswith("qcat:"):
+                    query = data.split(":", 1)[1].strip()
+                    await event.answer(f"Searching {query}…")
+                    msg = await event.get_message()
+                    await self._safe_edit(msg, f"🔎 <i>Searching for</i> <b>{escape(query)}</b>…")
+                    try:
+                        hits = await self._with_proxy_retry(lambda: self.ph.search(query, limit=self.cfg.max_fetch_results))
+                    except Exception as exc:
+                        await self._safe_edit(msg, f"⚠️ {escape(friendly_error(exc))}", buttons=[[Button.inline("⬅️ Back", data=b"nav:discover")]])
+                        return
+                    if not hits:
+                        await self._safe_edit(msg, f"No results found for <b>{escape(query)}</b>.", buttons=[[Button.inline("⬅️ Back", data=b"nav:discover")]])
+                        return
+                    rec = self.storage.get_user(event.sender_id)
+                    sid = self.state.put_search(query, hits)
+                    txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)))
                     await self._safe_edit(msg, txt, buttons=btns)
                     return
-                uid, pg = int(parts[2]), int(parts[3])
-                if act == "vip":
-                    s = set(self.storage.data["vip"])
-                    s.discard(uid) if uid in s else s.add(uid)
-                    self.storage.data["vip"] = sorted(s)
-                    self.storage.save()
-                    await event.answer("VIP updated.")
-                elif act == "ban":
-                    s = set(self.storage.data["banned"])
-                    s.discard(uid) if uid in s else s.add(uid)
-                    self.storage.data["banned"] = sorted(s)
-                    self.storage.save()
-                    await event.answer("Ban status updated.")
-                elif act == "rst":
-                    if str(uid) in self.storage.data["users"]:
-                        self.storage.data["users"][str(uid)]["downloads_today"] = 0
+
+                if data.startswith("adm:"):
+                    if not self.storage.is_admin(event.sender_id):
+                        await event.answer("Admin only.", alert=True)
+                        return
+                    action = data.split(":", 1)[1]
+                    msg = await event.get_message()
+                    if action == "maint":
+                        self.storage.data["settings"]["maintenance"] = not self.storage.data["settings"].get("maintenance", False)
                         self.storage.save()
-                    await event.answer("Daily quota reset.")
-                txt, btns = self._admin_users_view(pg)
-                await self._safe_edit(msg, txt, buttons=btns)
-                return
-
-            if data.startswith("pick:"):
-                tok = data.split(":", 1)[1]
-                url = self.state.get_url(tok)
-                if not url:
-                    await event.answer("Link expired. Search again.", alert=True)
+                        await event.answer("Maintenance toggled.")
+                        txt, btns = self._admin_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif action == "pause":
+                        self.storage.data["settings"]["paused"] = not self.storage.data["settings"].get("paused", False)
+                        self.storage.save()
+                        await event.answer("Pause mode toggled.")
+                        txt, btns = self._admin_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif action == "cancelall":
+                        n = self.state.cancel_all()
+                        await event.answer(f"Cancelled {n} job(s).", alert=True)
+                        txt, btns = self._admin_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif action == "backup":
+                        await event.answer("Sending JSON backup…")
+                        raw = json.dumps(self.storage.data, ensure_ascii=False, indent=2).encode("utf-8")
+                        bio = io.BytesIO(raw)
+                        bio.name = f"pornhub_bot_backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.json"
+                        await self.client.send_file(event.chat_id, bio, caption="💾 JSON state backup")
+                    elif action == "clrcache":
+                        count = len(self.storage.data.get("media_cache", {}))
+                        self.storage.data["media_cache"] = {}
+                        self.storage.save()
+                        await event.answer(f"Cleared {count} cached file(s).", alert=True)
+                        txt, btns = self._admin_view()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                    elif action == "csv":
+                        await event.answer("Sending CSV export…")
+                        bio = io.BytesIO(self.storage.export_users_csv())
+                        bio.name = f"pornhub_bot_users_{datetime.now(timezone.utc).strftime('%Y%m%d')}.csv"
+                        await self.client.send_file(event.chat_id, bio, caption="📊 Users CSV export")
                     return
-                await event.answer("Loading video…")
-                await self._present_video_card(event, url)
-                return
 
-            if data.startswith("dl:"):
-                _, tok, quality = data.split(":", 2)
-                url = self.state.get_url(tok)
-                if not url:
-                    await event.answer("Link expired. Send the URL again.", alert=True)
+                if data.startswith("sp:"):
+                    parts = data.split(":")
+                    sid, page_s = parts[1], parts[2]
+                    sort_by = parts[3] if len(parts) > 3 else "def"
+                    dur_filter = parts[4] if len(parts) > 4 else "all"
+                    rec = self.storage.get_user(event.sender_id)
+                    txt, btns = self._search_page_view(sid, int(page_s), int(rec.get("page_size", self.cfg.page_size)), sort_by=sort_by, dur_filter=dur_filter)
+                    await event.answer()
+                    await self._safe_edit(await event.get_message(), txt, buttons=btns)
                     return
-                await event.answer(f"Queued {quality} download…")
-                status = await event.respond(f"⏳ <i>Preparing</i> <code>{escape(quality)}</code> <i>download…</i>", parse_mode="html")
-                await self._enqueue_job(status, event.sender_id, event.chat_id, url, quality=quality)
-                return
 
-            if data.startswith("aud:"):
-                tok = data.split(":", 1)[1]
-                url = self.state.get_url(tok)
-                if not url:
-                    await event.answer("Link expired. Send the URL again.", alert=True)
+                if data.startswith("sf:"):
+                    parts = data.split(":")
+                    sid, sort_by = parts[1], parts[2]
+                    dur_filter = parts[3] if len(parts) > 3 else "all"
+                    rec = self.storage.get_user(event.sender_id)
+                    txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)), sort_by=sort_by, dur_filter=dur_filter)
+                    await event.answer(f"Sorted: {sort_by}")
+                    await self._safe_edit(await event.get_message(), txt, buttons=btns)
                     return
-                await event.answer("Queued MP3 extraction…")
-                status = await event.respond("⏳ <i>Preparing MP3 audio extraction…</i>", parse_mode="html")
-                await self._enqueue_job(status, event.sender_id, event.chat_id, url, quality="worst", mode="audio")
-                return
 
-            if data.startswith("fav:"):
-                tok = data.split(":", 1)[1]
-                url = self.state.get_url(tok)
-                if not url:
-                    await event.answer("Link expired.", alert=True)
+                if data.startswith("sd:"):
+                    parts = data.split(":")
+                    sid, dur_filter = parts[1], parts[2]
+                    sort_by = parts[3] if len(parts) > 3 else "def"
+                    rec = self.storage.get_user(event.sender_id)
+                    txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)), sort_by=sort_by, dur_filter=dur_filter)
+                    await event.answer(f"Filter: {dur_filter}")
+                    await self._safe_edit(await event.get_message(), txt, buttons=btns)
                     return
-                rec = self.storage.get_user(event.sender_id)
-                favs = list(rec.get("favorites", []))
-                existing = [f for f in favs if f.get("url") == url]
-                now_fav = not bool(existing)
-                if existing:
-                    favs = [f for f in favs if f.get("url") != url]
-                    rec["favorites"] = favs
+
+                if data.startswith("rel:"):
+                    tok = data.split(":", 1)[1]
+                    url = self.state.get_url(tok)
+                    if not url:
+                        await event.answer("Link expired. Send the URL again.", alert=True)
+                        return
+                    await event.answer("Finding related videos…")
+                    status = await event.respond("🔗 <i>Finding related videos…</i>", parse_mode="html")
+                    try:
+                        title, hits = await self._with_proxy_retry(lambda: self.ph.get_related_videos(url, limit=self.cfg.max_fetch_results))
+                    except Exception as exc:
+                        await self._safe_edit(status, f"⚠️ {escape(friendly_error(exc))}")
+                        return
+                    if not hits:
+                        await self._safe_edit(status, "No related videos found.")
+                        return
+                    rec = self.storage.get_user(event.sender_id)
+                    sid = self.state.put_search(title, hits)
+                    txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)), dur_filter=str(rec.get("default_dur_filter", "all")))
+                    await self._safe_edit(status, txt, buttons=btns)
+                    return
+
+                if data.startswith("prev:") or data.startswith("grid:"):
+                    kind_cb, tok = data.split(":", 1)
+                    url = self.state.get_url(tok)
+                    if not url:
+                        await event.answer("Link expired. Send the URL again.", alert=True)
+                        return
+                    await event.answer("Generating preview…" if kind_cb == "prev" else "Generating 3x3 grid…")
+                    status = await event.respond("🎞 <i>Preparing preview…</i>", parse_mode="html")
+                    base_dir = self.cfg.download_dir or Path(tempfile.gettempdir())
+                    work_dir = base_dir / f"phdl_prev_{secrets.token_hex(4)}"
+                    work_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        meta = await self._with_proxy_retry(lambda: self.ph.get_metadata(url))
+                        vid_path = await self._with_proxy_retry(
+                            lambda: self.ph.download(meta.raw_video, work_dir, quality="worst", remux=True)
+                        )
+                        if kind_cb == "prev":
+                            out_p = await generate_preview_clip(vid_path, work_dir / "preview.mp4", self.cfg.ffmpeg_path)
+                            probe = await probe_video(out_p)
+                            await self.client.send_file(
+                                event.chat_id,
+                                file=str(out_p),
+                                caption=f"🎞 <b>5s Preview:</b> {escape(meta.title[:70])}",
+                                parse_mode="html",
+                                attributes=[DocumentAttributeVideo(duration=probe.duration or 5, w=probe.width or 480, h=probe.height or 270, supports_streaming=True)],
+                                supports_streaming=True,
+                            )
+                        else:
+                            out_p = await generate_contact_sheet(vid_path, work_dir / "grid.jpg", self.cfg.ffmpeg_path)
+                            await self.client.send_file(
+                                event.chat_id,
+                                file=str(out_p),
+                                caption=f"🖼 <b>3×3 Contact Sheet:</b> {escape(meta.title[:70])}",
+                                parse_mode="html",
+                            )
+                        try:
+                            await status.delete()
+                        except Exception:
+                            pass
+                    except Exception as exc:
+                        await self._safe_edit(status, f"⚠️ {escape(friendly_error(exc))}")
+                    finally:
+                        shutil.rmtree(work_dir, ignore_errors=True)
+                    return
+
+                if data.startswith("fol:"):
+                    tok = data.split(":", 1)[1]
+                    url = self.state.get_url(tok)
+                    cached = self.ph.cache.get(url) if url else None
+                    author = cached.author if cached and cached.author != "Unknown" else None
+                    if not author:
+                        await event.answer("Creator unavailable for this video.", alert=True)
+                        return
+                    rec = self.storage.get_user(event.sender_id)
+                    wl = list(rec.get("watchlist", []))
+                    if any(w.get("query", "").lower() == author.lower() for w in wl):
+                        await event.answer(f"Already following {author}.")
+                        return
+                    wl.append({"name": author[:50], "query": author[:60], "last_url": url or ""})
+                    rec["watchlist"] = wl[:15]
                     self.storage.save()
-                    await event.answer("Removed from favorites.")
-                else:
+                    await event.answer(f"⭐ Following {author}!")
+                    return
+
+                if data.startswith("colb:"):
+                    sid = data.split(":", 1)[1]
+                    sess = self.state.get_search(sid)
+                    if not sess:
+                        await event.answer("Collection expired.", alert=True)
+                        return
+                    _, hits = sess
+                    rec = self.storage.get_user(event.sender_id)
+                    q = rec["default_quality"] if rec["default_quality"] != "ask" else "720p"
+                    await event.answer("Queueing top 5 videos…")
+                    for hit in hits[:5]:
+                        st = await event.respond(f"⏳ <i>Queued</i> {escape(hit.title[:55])} (<code>{escape(q)}</code>)…", parse_mode="html")
+                        await self._enqueue_job(st, event.sender_id, event.chat_id, hit.url, quality=q)
+                    return
+
+                if data.startswith("cre:"):
+                    tok = data.split(":", 1)[1]
+                    url = self.state.get_url(tok)
+                    cached = self.ph.cache.get(url) if url else None
+                    author = cached.author if cached and cached.author != "Unknown" else None
+                    if not author:
+                        await event.answer("Creator info unavailable for this video.", alert=True)
+                        return
+                    await event.answer(f"Searching {author}…")
+                    status = await event.respond(f"👤 <i>Searching videos by</i> <b>{escape(author)}</b>…", parse_mode="html")
+                    try:
+                        hits = await self._with_proxy_retry(lambda: self.ph.search(author, limit=self.cfg.max_fetch_results))
+                    except Exception as exc:
+                        await self._safe_edit(status, f"⚠️ {escape(friendly_error(exc))}")
+                        return
+                    if not hits:
+                        await self._safe_edit(status, f"No videos found for <b>{escape(author)}</b>.")
+                        return
+                    rec = self.storage.get_user(event.sender_id)
+                    sid = self.state.put_search(author, hits)
+                    txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)))
+                    await self._safe_edit(status, txt, buttons=btns)
+                    return
+
+                if data.startswith("clr:"):
+                    target = data.split(":", 1)[1]
+                    rec = self.storage.get_user(event.sender_id)
+                    if target == "favs":
+                        rec["favorites"] = []
+                        await event.answer("Favorites cleared.")
+                    elif target == "hist":
+                        rec["history"] = []
+                        await event.answer("History cleared.")
+                    self.storage.save()
+                    await self._safe_edit(await event.get_message(), "🗑 Cleared.", buttons=[[Button.inline("⬅️ Home", data=b"nav:home"), Button.inline("✖ Close", data=b"close")]])
+                    return
+
+                if data.startswith("admu:"):
+                    if not self.storage.is_admin(event.sender_id):
+                        await event.answer("Admin only.", alert=True)
+                        return
+                    parts = data.split(":")
+                    act = parts[1]
+                    msg = await event.get_message()
+                    if act == "page":
+                        txt, btns = self._admin_users_view(int(parts[2]))
+                        await event.answer()
+                        await self._safe_edit(msg, txt, buttons=btns)
+                        return
+                    uid, pg = int(parts[2]), int(parts[3])
+                    if act == "vip":
+                        s = set(self.storage.data["vip"])
+                        s.discard(uid) if uid in s else s.add(uid)
+                        self.storage.data["vip"] = sorted(s)
+                        self.storage.save()
+                        await event.answer("VIP updated.")
+                    elif act == "ban":
+                        s = set(self.storage.data["banned"])
+                        s.discard(uid) if uid in s else s.add(uid)
+                        self.storage.data["banned"] = sorted(s)
+                        self.storage.save()
+                        await event.answer("Ban status updated.")
+                    elif act == "rst":
+                        if str(uid) in self.storage.data["users"]:
+                            self.storage.data["users"][str(uid)]["downloads_today"] = 0
+                            self.storage.save()
+                        await event.answer("Daily quota reset.")
+                    txt, btns = self._admin_users_view(pg)
+                    await self._safe_edit(msg, txt, buttons=btns)
+                    return
+
+                if data.startswith("pick:"):
+                    tok = data.split(":", 1)[1]
+                    url = self.state.get_url(tok)
+                    if not url:
+                        await event.answer("Link expired. Search again.", alert=True)
+                        return
+                    await event.answer("Loading video…")
+                    await self._present_video_card(event, url)
+                    return
+
+                if data.startswith("dl:"):
+                    _, tok, quality = data.split(":", 2)
+                    url = self.state.get_url(tok)
+                    if not url:
+                        await event.answer("Link expired. Send the URL again.", alert=True)
+                        return
+                    await event.answer(f"Queued {quality} download…")
+                    status = await event.respond(f"⏳ <i>Preparing</i> <code>{escape(quality)}</code> <i>download…</i>", parse_mode="html")
+                    await self._enqueue_job(status, event.sender_id, event.chat_id, url, quality=quality)
+                    return
+
+                if data.startswith("aud:"):
+                    tok = data.split(":", 1)[1]
+                    url = self.state.get_url(tok)
+                    if not url:
+                        await event.answer("Link expired. Send the URL again.", alert=True)
+                        return
+                    await event.answer("Queued MP3 extraction…")
+                    status = await event.respond("⏳ <i>Preparing MP3 audio extraction…</i>", parse_mode="html")
+                    await self._enqueue_job(status, event.sender_id, event.chat_id, url, quality="worst", mode="audio")
+                    return
+
+                if data.startswith("fav:"):
+                    tok = data.split(":", 1)[1]
+                    url = self.state.get_url(tok)
+                    if not url:
+                        await event.answer("Link expired.", alert=True)
+                        return
+                    rec = self.storage.get_user(event.sender_id)
+                    favs = list(rec.get("favorites", []))
+                    existing = [f for f in favs if f.get("url") == url]
+                    now_fav = not bool(existing)
+                    if existing:
+                        favs = [f for f in favs if f.get("url") != url]
+                        rec["favorites"] = favs
+                        self.storage.save()
+                        await event.answer("Removed from favorites.")
+                    else:
+                        cached = self.ph.cache.get(url)
+                        favs.insert(0, {"url": url, "title": cached.title if cached else url})
+                        rec["favorites"] = favs[:30]
+                        self.storage.save()
+                        await event.answer("Saved to favorites ❤️")
                     cached = self.ph.cache.get(url)
-                    favs.insert(0, {"url": url, "title": cached.title if cached else url})
-                    rec["favorites"] = favs[:30]
+                    try:
+                        await event.edit(buttons=self._quality_buttons(tok, cached.qualities if cached else [], is_fav=now_fav))
+                    except Exception:
+                        pass
+                    return
+
+                if data.startswith("cancel:"):
+                    job_id = data.split(":", 1)[1]
+                    job = self.state.jobs.get(job_id)
+                    if not job:
+                        await event.answer("Job already finished.", alert=True)
+                        return
+                    if job.user_id != event.sender_id and not self.storage.is_admin(event.sender_id):
+                        await event.answer("Only the requester or an admin can cancel this.", alert=True)
+                        return
+                    self.state.cancel_job(job_id)
+                    await event.answer("Cancellation requested.")
+                    return
+
+                if data.startswith("set:"):
+                    rec = self.storage.get_user(event.sender_id)
+                    parts = data.split(":")
+                    if parts[1] == "q" and len(parts) == 3:
+                        rec["default_quality"] = parts[2]
+                    elif parts[1] == "auto":
+                        rec["auto_download"] = not rec.get("auto_download", False)
+                    elif parts[1] == "doc":
+                        rec["send_as_document"] = not rec.get("send_as_document", False)
+                    elif parts[1] == "spoiler":
+                        rec["use_spoiler"] = not rec.get("use_spoiler", False)
+                    elif parts[1] == "thumb":
+                        rec["attach_thumbnail"] = not rec.get("attach_thumbnail", True)
+                    elif parts[1] == "remux":
+                        rec["remux_mp4"] = not rec.get("remux_mp4", True)
+                    elif parts[1] == "dur":
+                        dmodes = ["all", "short", "med", "long"]
+                        cur = str(rec.get("default_dur_filter", "all"))
+                        rec["default_dur_filter"] = dmodes[(dmodes.index(cur) + 1) % len(dmodes)] if cur in dmodes else "all"
+                    elif parts[1] == "cap":
+                        modes = ["full", "minimal", "none"]
+                        cur = str(rec.get("caption_mode", "full"))
+                        rec["caption_mode"] = modes[(modes.index(cur) + 1) % len(modes)] if cur in modes else "full"
+                    elif parts[1] == "page":
+                        cycle = [5, 8, 10]
+                        cur = int(rec.get("page_size", 5))
+                        rec["page_size"] = cycle[(cycle.index(cur) + 1) % len(cycle)] if cur in cycle else 5
                     self.storage.save()
-                    await event.answer("Saved to favorites ❤️")
-                cached = self.ph.cache.get(url)
+                    await event.answer("Settings updated.")
+                    txt, btns = self._settings_text_and_buttons(rec)
+                    await self._safe_edit(await event.get_message(), txt, buttons=btns)
+
+            except Exception as cb_exc:
+                logger.exception("Unhandled callback error for %s", event.data)
                 try:
-                    await event.edit(buttons=self._quality_buttons(tok, cached.qualities if cached else [], is_fav=now_fav))
+                    await event.answer(f"⚠️ {str(cb_exc)[:170]}", alert=True)
                 except Exception:
                     pass
-                return
-
-            if data.startswith("cancel:"):
-                job_id = data.split(":", 1)[1]
-                job = self.state.jobs.get(job_id)
-                if not job:
-                    await event.answer("Job already finished.", alert=True)
-                    return
-                if job.user_id != event.sender_id and not self.storage.is_admin(event.sender_id):
-                    await event.answer("Only the requester or an admin can cancel this.", alert=True)
-                    return
-                self.state.cancel_job(job_id)
-                await event.answer("Cancellation requested.")
-                return
-
-            if data.startswith("set:"):
-                rec = self.storage.get_user(event.sender_id)
-                parts = data.split(":")
-                if parts[1] == "q" and len(parts) == 3:
-                    rec["default_quality"] = parts[2]
-                elif parts[1] == "auto":
-                    rec["auto_download"] = not rec.get("auto_download", False)
-                elif parts[1] == "doc":
-                    rec["send_as_document"] = not rec.get("send_as_document", False)
-                elif parts[1] == "spoiler":
-                    rec["use_spoiler"] = not rec.get("use_spoiler", False)
-                elif parts[1] == "thumb":
-                    rec["attach_thumbnail"] = not rec.get("attach_thumbnail", True)
-                elif parts[1] == "remux":
-                    rec["remux_mp4"] = not rec.get("remux_mp4", True)
-                elif parts[1] == "dur":
-                    dmodes = ["all", "short", "med", "long"]
-                    cur = str(rec.get("default_dur_filter", "all"))
-                    rec["default_dur_filter"] = dmodes[(dmodes.index(cur) + 1) % len(dmodes)] if cur in dmodes else "all"
-                elif parts[1] == "cap":
-                    modes = ["full", "minimal", "none"]
-                    cur = str(rec.get("caption_mode", "full"))
-                    rec["caption_mode"] = modes[(modes.index(cur) + 1) % len(modes)] if cur in modes else "full"
-                elif parts[1] == "page":
-                    cycle = [5, 8, 10]
-                    cur = int(rec.get("page_size", 5))
-                    rec["page_size"] = cycle[(cycle.index(cur) + 1) % len(cycle)] if cur in cycle else 5
-                self.storage.save()
-                await event.answer("Settings updated.")
-                txt, btns = self._settings_text_and_buttons(rec)
-                await self._safe_edit(await event.get_message(), txt, buttons=btns)
 
     async def _resolve_startup_tg_proxy(self) -> str | None:
         if self.cfg.tg_proxy:
@@ -4718,7 +4849,6 @@ class PornhubBotApp:
         except Exception as exc:
             logger.warning("Auto-proxy lookup failed: %s", exc)
         return None
-
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=self.cfg.io_thread_workers))
@@ -4774,6 +4904,7 @@ class PornhubBotApp:
                 await health_srv.wait_closed()
             raise last_exc
         me = await self.client.get_me()
+        await self._register_bot_commands()
         logger.info("Bot started as @%s (storage=%s, upload_workers=%d)", me.username, self.storage.mode, self.cfg.upload_workers)
         watchdog_task = asyncio.create_task(self._background_watchdog(), name="bg-watchdog")
         watchlist_task = asyncio.create_task(self._background_watchlist(), name="bg-watchlist")
