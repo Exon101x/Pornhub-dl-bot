@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -135,6 +136,7 @@ class Config:
     max_queue_size: int = 50
     global_upload_slots: int = 16
     api_concurrency: int = 8
+    io_thread_workers: int = 12
     download_timeout_sec: int = 1800
     upload_timeout_sec: int = 1800
     meta_cache_ttl_sec: int = 900
@@ -200,6 +202,7 @@ class Config:
             max_queue_size=max(5, int(os.getenv("MAX_QUEUE_SIZE", "50"))),
             global_upload_slots=max(2, int(os.getenv("GLOBAL_UPLOAD_SLOTS", "16"))),
             api_concurrency=max(1, int(os.getenv("API_CONCURRENCY", "8"))),
+            io_thread_workers=max(2, int(os.getenv("IO_THREAD_WORKERS", "12"))),
             download_timeout_sec=max(60, int(os.getenv("DOWNLOAD_TIMEOUT_SEC", "1800"))),
             upload_timeout_sec=max(60, int(os.getenv("UPLOAD_TIMEOUT_SEC", "1800"))),
             meta_cache_ttl_sec=max(60, int(os.getenv("META_CACHE_TTL_SEC", "900"))),
@@ -454,6 +457,7 @@ PORNHUB_URL_RE = re.compile(
 )
 
 SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+QUICK_CATEGORIES = ("Trending", "Popular", "HD 1080p", "4K", "Amateur", "Verified", "Shorties", "Top Rated")
 
 
 def extract_pornhub_url(text: str) -> str | None:
@@ -507,6 +511,16 @@ def progress_bar(current: float, total: float, width: int = 12) -> str:
     ratio = min(1.0, max(0.0, current / total))
     filled = int(round(ratio * width))
     return "▰" * filled + "▱" * (width - filled)
+
+
+def safe_callback_bytes(prefix: str, value: str, max_bytes: int = 64) -> bytes:
+    """Encode prefix + value into UTF-8 bytes strictly within Telegram's 64-byte limit."""
+    p_bytes = prefix.encode("utf-8")
+    budget = max(0, max_bytes - len(p_bytes))
+    v_bytes = value.encode("utf-8")[:budget]
+    # Decode with ignore to avoid splitting a multi-byte UTF-8 sequence, then re-encode
+    clean_val = v_bytes.decode("utf-8", errors="ignore")
+    return (prefix + clean_val).encode("utf-8")
 
 
 def normalize_thumbnail_jpeg(raw_bytes: bytes, dest_path: Path) -> Path | None:
@@ -845,8 +859,13 @@ class PornhubService:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.cache = MetadataCache(ttl_sec=cfg.meta_cache_ttl_sec)
-        self._api_sem = asyncio.Semaphore(cfg.api_concurrency)
+        self._api_sem: asyncio.Semaphore | None = None
         self._client = self._build_client()
+
+    def _get_api_sem(self) -> asyncio.Semaphore:
+        if self._api_sem is None:
+            self._api_sem = asyncio.Semaphore(self.cfg.api_concurrency)
+        return self._api_sem
 
     def _build_client(self) -> PHClient:
         rc_kwargs: dict[str, Any] = {}
@@ -893,7 +912,7 @@ class PornhubService:
             if cached is not None:
                 return cached
 
-        async with self._api_sem:
+        async with self._get_api_sem():
             video = await self._client.get_video(url)
             await self._hydrate_video(video)
 
@@ -933,7 +952,7 @@ class PornhubService:
         if not callable(search_fn):
             raise RuntimeError("Installed pornhub_api does not expose a search method.")
 
-        async with self._api_sem:
+        async with self._get_api_sem():
             raw = search_fn(query)
             if inspect.isawaitable(raw):
                 raw = await raw
@@ -1181,13 +1200,22 @@ class PornhubBotApp:
         self.storage = StorageBackend(cfg)
         self.ph = PornhubService(cfg)
         self.state = RuntimeState()
-        self.dl_sem = asyncio.Semaphore(cfg.max_concurrent_downloads)
-        self.upload_slots = asyncio.Semaphore(cfg.global_upload_slots)
-        self.client = TelegramClient(
-            session=str(cfg.bot_data_file.parent / "pornhub_bot_session"),
-            api_id=cfg.api_id,
-            api_hash=cfg.api_hash,
-        )
+        self.dl_sem: asyncio.Semaphore | None = None
+        self.upload_slots: asyncio.Semaphore | None = None
+        self.client: TelegramClient | None = None
+
+    def _init_async_resources(self) -> None:
+        """Initialize loop-bound asyncio primitives & Telethon client inside the running event loop."""
+        if self.dl_sem is None:
+            self.dl_sem = asyncio.Semaphore(self.cfg.max_concurrent_downloads)
+        if self.upload_slots is None:
+            self.upload_slots = asyncio.Semaphore(self.cfg.global_upload_slots)
+        if self.client is None:
+            self.client = TelegramClient(
+                session=str(self.cfg.bot_data_file.parent / "pornhub_bot_session"),
+                api_id=self.cfg.api_id,
+                api_hash=self.cfg.api_hash,
+            )
 
     # --- Access, Cooldown, & Force-Sub Guards ---
 
@@ -1250,6 +1278,8 @@ class PornhubBotApp:
             await event.reply(text, parse_mode="html", buttons=buttons, link_preview=False)
 
     async def _safe_edit(self, msg: Any, text: str, buttons: Any = None) -> None:
+        if msg is None:
+            return
         try:
             await msg.edit(text, parse_mode="html", buttons=buttons, link_preview=False)
         except MessageNotModifiedError:
@@ -1304,6 +1334,99 @@ class PornhubBotApp:
         rows.append([Button.inline("✖ Close", data=b"close")])
         return rows
 
+    def _home_view(self, user_id: int) -> tuple[str, list[list[Any]]]:
+        rec = self.storage.get_user(user_id)
+        is_admin = self.storage.is_admin(user_id)
+        is_vip = self.storage.is_vip(user_id)
+        role_badge = "👑 Admin" if is_admin else ("⭐ VIP" if is_vip else "👤 Standard")
+        if is_vip or self.cfg.daily_download_limit == 0:
+            quota_line = "♾ Unlimited"
+        else:
+            used = int(rec.get("downloads_today", 0))
+            lim = self.cfg.daily_download_limit
+            quota_line = f"<code>{progress_bar(used, lim, width=8)}</code> {used}/{lim}"
+
+        text = (
+            "🎬 <b>PH DL Bot — 2 GB MTProto Downloader</b>\n"
+            "<blockquote>"
+            f"🪪 <b>Status:</b> {role_badge} • 🎯 <b>Quality:</b> <code>{escape(str(rec['default_quality']).upper())}</code>\n"
+            f"📅 <b>Daily Quota:</b> {quota_line}\n"
+            f"📋 <b>Active Queue:</b> {len(self.state.jobs)}/{self.cfg.max_concurrent_downloads} slots\n\n"
+            "Paste any Pornhub URL in chat, use <code>/search &lt;query&gt;</code>, or explore below:"
+            "</blockquote>"
+        )
+        buttons: list[list[Any]] = [
+            [Button.inline("🔎 Search & Discover", data=b"nav:discover"), Button.inline("⚙️ Settings", data=b"nav:settings")],
+            [Button.inline("❤️ Favorites", data=b"nav:favs"), Button.inline("🕘 History", data=b"nav:hist")],
+            [Button.inline("📊 Profile & Stats", data=b"nav:profile"), Button.inline("📋 Queue", data=b"nav:queue")],
+            [Button.inline("📖 Help", data=b"nav:help")],
+        ]
+        if is_admin:
+            buttons.append([Button.inline("🛡 Admin Console", data=b"nav:admin")])
+        return text, buttons
+
+    def _discover_view(self, user_id: int) -> tuple[str, list[list[Any]]]:
+        rec = self.storage.get_user(user_id)
+        recent = rec.get("recent_searches", [])[:4]
+        recent_block = (
+            "\n<b>Recent Searches:</b> " + ", ".join(f"<code>{escape(q)}</code>" for q in recent)
+            if recent else ""
+        )
+        text = (
+            "🔎 <b>Search &amp; Discovery Hub</b>\n"
+            "<blockquote>"
+            "Tap a quick category below, run <code>/search &lt;query&gt;</code>, or use inline mode <code>@BotUsername query</code>."
+            f"{recent_block}"
+            "</blockquote>"
+        )
+        buttons: list[list[Any]] = []
+        row: list[Any] = []
+        for cat in QUICK_CATEGORIES:
+            row.append(Button.inline(f"🔥 {cat}", data=safe_callback_bytes("qcat:", cat)))
+            if len(row) == 2:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+        if recent:
+            buttons.append([Button.inline(f"🕘 {q[:18]}", data=safe_callback_bytes("qcat:", q)) for q in recent[:2]])
+        buttons.append([Button.inline("⬅️ Back", data=b"nav:home"), Button.inline("✖ Close", data=b"close")])
+        return text, buttons
+
+    def _admin_view(self) -> tuple[str, list[list[Any]]]:
+        st = self.storage.data["settings"]
+        stats = self.storage.data["stats"]
+        text = (
+            "🛡 <b>Admin Console</b>\n"
+            "<blockquote>"
+            f"👥 <b>Users:</b> {len(self.storage.data['users'])} • "
+            f"⭐ <b>VIP:</b> {len(self.storage.data['vip'])} • "
+            f"🚫 <b>Banned:</b> {len(self.storage.data['banned'])}\n"
+            f"📋 <b>Active Jobs:</b> {len(self.state.jobs)}/{self.cfg.max_concurrent_downloads} • "
+            f"📦 <b>Total:</b> {stats['total_downloads']} ({format_bytes(stats['total_bytes'])})\n"
+            f"🛠 <b>Maintenance:</b> {'ON' if st['maintenance'] else 'OFF'} • "
+            f"⏸ <b>Paused:</b> {'ON' if st['paused'] else 'OFF'}\n"
+            f"📢 <b>Force-Sub:</b> <code>{escape(st['force_sub_channel'] or 'off')}</code> • "
+            f"🪵 <b>Log:</b> <code>{st['log_channel_id'] or 'off'}</code>"
+            "</blockquote>"
+        )
+        buttons = [
+            [
+                Button.inline(f"🛠 Maint: {'ON' if st['maintenance'] else 'OFF'}", data=b"adm:maint"),
+                Button.inline(f"⏸ Pause: {'ON' if st['paused'] else 'OFF'}", data=b"adm:pause"),
+            ],
+            [
+                Button.inline("🛑 Cancel All Jobs", data=b"adm:cancelall"),
+                Button.inline("🔄 Refresh", data=b"nav:admin"),
+            ],
+            [
+                Button.inline("💾 Backup JSON", data=b"adm:backup"),
+                Button.inline("📊 Export CSV", data=b"adm:csv"),
+            ],
+            [Button.inline("⬅️ Home", data=b"nav:home"), Button.inline("✖ Close", data=b"close")],
+        ]
+        return text, buttons
+
     def _settings_text_and_buttons(self, rec: dict[str, Any]) -> tuple[str, list[list[Any]]]:
         text = (
             "⚙️ <b>Download Settings</b>\n"
@@ -1341,7 +1464,7 @@ class PornhubBotApp:
                 Button.inline(f"🎞 Remux: {'ON' if rec['remux_mp4'] else 'OFF'}", data=b"set:remux"),
                 Button.inline(f"📄 Page: {rec['page_size']}", data=b"set:page"),
             ],
-            [Button.inline("✖ Close", data=b"close")],
+            [Button.inline("⬅️ Home", data=b"nav:home"), Button.inline("✖ Close", data=b"close")],
         ]
         return text, buttons
 
@@ -1578,8 +1701,8 @@ class PornhubBotApp:
                         )
                     else:
                         target = work_dir / f"{stem}{media_path.suffix or '.mp4'}"
-                        if target != media_path:
-                            media_path.rename(target)
+                        if target.resolve() != media_path.resolve():
+                            shutil.move(str(media_path), str(target))
                             media_path = target
 
                     # Split if > MAX_UPLOAD_MB
@@ -1671,16 +1794,35 @@ class PornhubBotApp:
                                     supports_streaming=True,
                                 )
                             ]
-                            await self.client.send_file(
-                                chat_id,
-                                file=uploaded_file,
-                                caption=caption,
-                                parse_mode="html",
-                                attributes=attrs,
-                                supports_streaming=True,
-                                thumb=str(thumb_path) if thumb_path and thumb_path.exists() else None,
-                                spoiler=bool(rec.get("use_spoiler", False)),
-                            )
+                            if rec.get("use_spoiler", False):
+                                thumb_input = (
+                                    await self.client.upload_file(str(thumb_path))
+                                    if thumb_path and thumb_path.exists()
+                                    else None
+                                )
+                                media = tl_types.InputMediaUploadedDocument(
+                                    file=uploaded_file,
+                                    mime_type="video/mp4",
+                                    attributes=attrs,
+                                    thumb=thumb_input,
+                                    spoiler=True,
+                                )
+                                await self.client.send_file(
+                                    chat_id,
+                                    file=media,
+                                    caption=caption,
+                                    parse_mode="html",
+                                )
+                            else:
+                                await self.client.send_file(
+                                    chat_id,
+                                    file=uploaded_file,
+                                    caption=caption,
+                                    parse_mode="html",
+                                    attributes=attrs,
+                                    supports_streaming=True,
+                                    thumb=str(thumb_path) if thumb_path and thumb_path.exists() else None,
+                                )
 
                     self.storage.record_download(user_id, local_meta.title, local_meta.url, quality, total_uploaded_bytes)
                     await self._log_event(
@@ -1712,25 +1854,8 @@ class PornhubBotApp:
         async def cmd_start(event: events.NewMessage.Event) -> None:
             if not await self._check_access(event):
                 return
-            await event.reply(
-                "🎬 <b>Pornhub DL Bot — 2 GB MTProto Downloader</b>\n"
-                "<blockquote>"
-                "Send any Pornhub video URL directly in chat to fetch metadata and download up to 2 GB via Telethon MTProto.\n\n"
-                "<b>Core Commands:</b>\n"
-                "• <code>/search &lt;query&gt;</code> — Search videos with paginated results\n"
-                "• <code>/video &lt;url&gt;</code> — Fetch video card &amp; quality picker\n"
-                "• <code>/audio &lt;url&gt;</code> — Extract MP3 audio\n"
-                "• <code>/clip &lt;start&gt; &lt;end&gt; &lt;url&gt;</code> — Trim &amp; download a clip\n"
-                "• <code>/rename &lt;name&gt; | &lt;url&gt;</code> — Custom output filename\n"
-                "• <code>/settings</code> — Quality, Auto-DL, Document, Spoiler, Remux\n"
-                "• <code>/favorites</code> • <code>/history</code> • <code>/queue</code> • <code>/profile</code> • <code>/cancel</code>"
-                "</blockquote>",
-                parse_mode="html",
-                buttons=[
-                    [Button.inline("⚙️ Settings", data=b"open:settings"), Button.inline("📊 Profile", data=b"open:profile")],
-                    [Button.inline("❤️ Favorites", data=b"open:favs"), Button.inline("🕘 History", data=b"open:hist")],
-                ],
-            )
+            txt, btns = self._home_view(event.sender_id)
+            await event.reply(txt, parse_mode="html", buttons=btns, link_preview=False)
 
         @self.client.on(events.NewMessage(pattern=r"^/help(?:\s|$)"))
         async def cmd_help(event: events.NewMessage.Event) -> None:
@@ -1760,7 +1885,7 @@ class PornhubBotApp:
                 parse_mode="html",
             )
 
-        @self.client.on(events.NewMessage(pattern=r"^/search(?:\s+(.+))?$", flags=re.DOTALL))
+        @self.client.on(events.NewMessage(pattern=re.compile(r"^/search(?:\s+(.+))?$", re.DOTALL)))
         async def cmd_search(event: events.NewMessage.Event) -> None:
             if not await self._check_access(event):
                 return
@@ -1973,21 +2098,8 @@ class PornhubBotApp:
         async def cmd_admin(event: events.NewMessage.Event) -> None:
             if not _admin_only(event.sender_id):
                 return
-            st = self.storage.data["settings"]
-            await event.reply(
-                "🛡 <b>Admin Console</b>\n"
-                "<blockquote>"
-                f"👥 <b>Users:</b> {len(self.storage.data['users'])} • "
-                f"⭐ <b>VIP:</b> {len(self.storage.data['vip'])} • "
-                f"🚫 <b>Banned:</b> {len(self.storage.data['banned'])}\n"
-                f"📋 <b>Active Jobs:</b> {len(self.state.jobs)}/{self.cfg.max_concurrent_downloads}\n"
-                f"🛠 <b>Maintenance:</b> {'ON' if st['maintenance'] else 'OFF'} • "
-                f"⏸ <b>Paused:</b> {'ON' if st['paused'] else 'OFF'}\n"
-                f"📢 <b>Force-Sub:</b> <code>{escape(st['force_sub_channel'] or 'off')}</code>\n"
-                f"🪵 <b>Log Channel:</b> <code>{st['log_channel_id'] or 'off'}</code>"
-                "</blockquote>",
-                parse_mode="html",
-            )
+            txt, btns = self._admin_view()
+            await event.reply(txt, parse_mode="html", buttons=btns)
 
         @self.client.on(events.NewMessage(pattern=r"^/users(?:\s|$)"))
         async def cmd_users(event: events.NewMessage.Event) -> None:
@@ -2102,7 +2214,7 @@ class PornhubBotApp:
             n = self.state.cancel_all()
             await event.reply(f"🛑 Cancelled {n} active job(s).")
 
-        @self.client.on(events.NewMessage(pattern=r"^/broadcast\s+(.+)$", flags=re.DOTALL))
+        @self.client.on(events.NewMessage(pattern=re.compile(r"^/broadcast\s+(.+)$", re.DOTALL)))
         async def cmd_broadcast(event: events.NewMessage.Event) -> None:
             if not _admin_only(event.sender_id):
                 return
@@ -2149,6 +2261,11 @@ class PornhubBotApp:
 
         @self.client.on(events.InlineQuery)
         async def on_inline_query(event: events.InlineQuery.Event) -> None:
+            uid = event.sender_id
+            if not uid or not self.storage.is_allowed(uid):
+                return
+            if self.storage.data["settings"].get("maintenance") and not self.storage.is_admin(uid):
+                return
             query = (event.text or "").strip()
             if len(query) < 2:
                 return
@@ -2183,29 +2300,113 @@ class PornhubBotApp:
             if not await self._check_access(event, is_command=False):
                 return
 
-            if data.startswith("open:"):
+            if data.startswith("nav:"):
                 section = data.split(":", 1)[1]
                 await event.answer()
                 rec = self.storage.get_user(event.sender_id)
-                if section == "settings":
+                back_row = [[Button.inline("⬅️ Home", data=b"nav:home"), Button.inline("✖ Close", data=b"close")]]
+                msg = await event.get_message()
+                if section == "home":
+                    txt, btns = self._home_view(event.sender_id)
+                    await self._safe_edit(msg, txt, buttons=btns)
+                elif section == "discover":
+                    txt, btns = self._discover_view(event.sender_id)
+                    await self._safe_edit(msg, txt, buttons=btns)
+                elif section == "settings":
                     txt, btns = self._settings_text_and_buttons(rec)
-                    await event.edit(txt, parse_mode="html", buttons=btns)
+                    await self._safe_edit(msg, txt, buttons=btns)
                 elif section == "profile":
                     role = "Admin" if self.storage.is_admin(event.sender_id) else ("VIP" if self.storage.is_vip(event.sender_id) else "Standard")
-                    await event.edit(
-                        f"📊 <b>Profile</b>\n<blockquote>🆔 <code>{event.sender_id}</code> ({role})\n"
-                        f"⬇️ Downloads: {rec['downloads_today']} today / {rec['downloads_total']} total</blockquote>",
-                        parse_mode="html",
-                        buttons=[[Button.inline("✖ Close", data=b"close")]],
+                    stats = self.storage.data["stats"]
+                    await self._safe_edit(
+                        msg,
+                        f"📊 <b>Profile &amp; Stats</b>\n<blockquote>"
+                        f"🆔 <b>User ID:</b> <code>{event.sender_id}</code> ({role})\n"
+                        f"⬇️ <b>Your Downloads:</b> {rec['downloads_today']} today / {rec['downloads_total']} total\n"
+                        f"🌐 <b>Server Total:</b> {stats['total_downloads']} ({format_bytes(stats['total_bytes'])})\n"
+                        f"💾 <b>Backend:</b> <code>{self.storage.mode}</code></blockquote>",
+                        buttons=back_row,
                     )
                 elif section == "favs":
                     favs = rec.get("favorites", [])
                     body = "\n".join(f"• <a href=\"{escape(f['url'], quote=True)}\">{escape(f['title'][:60])}</a>" for f in favs[:10]) or "No favorites yet."
-                    await event.edit(f"❤️ <b>Favorites</b>\n<blockquote>{body}</blockquote>", parse_mode="html", link_preview=False, buttons=[[Button.inline("✖ Close", data=b"close")]])
+                    await self._safe_edit(msg, f"❤️ <b>Favorites</b>\n<blockquote>{body}</blockquote>", buttons=back_row)
                 elif section == "hist":
                     hist = rec.get("history", [])
                     body = "\n".join(f"• {escape(h['title'][:55])} (<code>{escape(h.get('quality', ''))}</code>)" for h in hist[:10]) or "No history yet."
-                    await event.edit(f"🕘 <b>History</b>\n<blockquote>{body}</blockquote>", parse_mode="html", buttons=[[Button.inline("✖ Close", data=b"close")]])
+                    await self._safe_edit(msg, f"🕘 <b>Recent Downloads</b>\n<blockquote>{body}</blockquote>", buttons=back_row)
+                elif section == "queue":
+                    jobs = list(self.state.jobs.values())
+                    body = "\n".join(f"• <code>{j.job_id}</code> [{escape(j.quality)}] — {escape(j.title[:50])}" for j in jobs[:10]) or "Queue is empty."
+                    await self._safe_edit(msg, f"📋 <b>Active Queue ({len(jobs)}/{self.cfg.max_queue_size})</b>\n<blockquote>{body}</blockquote>", buttons=back_row)
+                elif section == "help":
+                    await self._safe_edit(
+                        msg,
+                        "📖 <b>Quick Help</b>\n<blockquote>"
+                        "• Paste any Pornhub video link to download up to 2 GB.\n"
+                        "• <code>/search &lt;query&gt;</code> or inline <code>@BotUsername query</code>\n"
+                        "• <code>/audio &lt;url&gt;</code> • <code>/clip &lt;start&gt; &lt;end&gt; &lt;url&gt;</code> • <code>/rename name | url</code>\n"
+                        "• Reply to a photo with <code>/setthumb</code> for custom thumbnails.</blockquote>",
+                        buttons=back_row,
+                    )
+                elif section == "admin" and self.storage.is_admin(event.sender_id):
+                    txt, btns = self._admin_view()
+                    await self._safe_edit(msg, txt, buttons=btns)
+                return
+
+            if data.startswith("qcat:"):
+                query = data.split(":", 1)[1].strip()
+                await event.answer(f"Searching {query}…")
+                msg = await event.get_message()
+                await self._safe_edit(msg, f"🔎 <i>Searching for</i> <b>{escape(query)}</b>…")
+                try:
+                    hits = await self.ph.search(query, limit=self.cfg.max_fetch_results)
+                except Exception as exc:
+                    await self._safe_edit(msg, f"⚠️ {escape(friendly_error(exc))}", buttons=[[Button.inline("⬅️ Back", data=b"nav:discover")]])
+                    return
+                if not hits:
+                    await self._safe_edit(msg, f"No results found for <b>{escape(query)}</b>.", buttons=[[Button.inline("⬅️ Back", data=b"nav:discover")]])
+                    return
+                rec = self.storage.get_user(event.sender_id)
+                sid = self.state.put_search(query, hits)
+                txt, btns = self._search_page_view(sid, 0, int(rec.get("page_size", self.cfg.page_size)))
+                await self._safe_edit(msg, txt, buttons=btns)
+                return
+
+            if data.startswith("adm:"):
+                if not self.storage.is_admin(event.sender_id):
+                    await event.answer("Admin only.", alert=True)
+                    return
+                action = data.split(":", 1)[1]
+                msg = await event.get_message()
+                if action == "maint":
+                    self.storage.data["settings"]["maintenance"] = not self.storage.data["settings"].get("maintenance", False)
+                    self.storage.save()
+                    await event.answer("Maintenance toggled.")
+                    txt, btns = self._admin_view()
+                    await self._safe_edit(msg, txt, buttons=btns)
+                elif action == "pause":
+                    self.storage.data["settings"]["paused"] = not self.storage.data["settings"].get("paused", False)
+                    self.storage.save()
+                    await event.answer("Pause mode toggled.")
+                    txt, btns = self._admin_view()
+                    await self._safe_edit(msg, txt, buttons=btns)
+                elif action == "cancelall":
+                    n = self.state.cancel_all()
+                    await event.answer(f"Cancelled {n} job(s).", alert=True)
+                    txt, btns = self._admin_view()
+                    await self._safe_edit(msg, txt, buttons=btns)
+                elif action == "backup":
+                    await event.answer("Sending JSON backup…")
+                    raw = json.dumps(self.storage.data, ensure_ascii=False, indent=2).encode("utf-8")
+                    bio = io.BytesIO(raw)
+                    bio.name = f"pornhub_bot_backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.json"
+                    await self.client.send_file(event.chat_id, bio, caption="💾 JSON state backup")
+                elif action == "csv":
+                    await event.answer("Sending CSV export…")
+                    bio = io.BytesIO(self.storage.export_users_csv())
+                    bio.name = f"pornhub_bot_users_{datetime.now(timezone.utc).strftime('%Y%m%d')}.csv"
+                    await self.client.send_file(event.chat_id, bio, caption="📊 Users CSV export")
                 return
 
             if data.startswith("sp:"):
@@ -2257,6 +2458,7 @@ class PornhubBotApp:
                 rec = self.storage.get_user(event.sender_id)
                 favs = list(rec.get("favorites", []))
                 existing = [f for f in favs if f.get("url") == url]
+                now_fav = not bool(existing)
                 if existing:
                     favs = [f for f in favs if f.get("url") != url]
                     rec["favorites"] = favs
@@ -2268,6 +2470,11 @@ class PornhubBotApp:
                     rec["favorites"] = favs[:30]
                     self.storage.save()
                     await event.answer("Saved to favorites ❤️")
+                cached = self.ph.cache.get(url)
+                try:
+                    await event.edit(buttons=self._quality_buttons(tok, cached.qualities if cached else [], is_fav=now_fav))
+                except Exception:
+                    pass
                 return
 
             if data.startswith("cancel:"):
@@ -2308,6 +2515,9 @@ class PornhubBotApp:
                 await self._safe_edit(await event.get_message(), txt, buttons=btns)
 
     async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=self.cfg.io_thread_workers))
+        self._init_async_resources()
         self.register_handlers()
         health_srv = await start_health_server(self.cfg.health_port)
         await self.client.start(bot_token=self.cfg.bot_token)
