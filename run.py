@@ -63,7 +63,7 @@ def ensure_venv_and_deps() -> Path:
                 str(py), "-m", "pip", "install",
                 "unofficial-api-for-pornhub>=6.0.0", "telethon>=1.36.0",
                 "python-dotenv>=1.0.0", "pillow>=10.0.0",
-                "pymongo[srv]>=4.6.0", "aiohttp>=3.10.0",
+                "pymongo[srv]>=4.6.0", "aiohttp>=3.10.0", "python-socks[asyncio]>=2.5.0",
             ])
     return py
 

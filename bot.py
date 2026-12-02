@@ -39,6 +39,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import aiohttp
 from dotenv import load_dotenv
@@ -146,6 +147,8 @@ class Config:
     download_timeout_sec: int = 1800
     upload_timeout_sec: int = 1800
     meta_cache_ttl_sec: int = 900
+    tg_proxy: str | None = None
+    tg_auto_proxy: bool = True
     proxy_url: str | None = None
     proxy_list_url: str | None = None
     request_delay_sec: float | None = None
@@ -217,6 +220,8 @@ class Config:
             download_timeout_sec=max(60, int(os.getenv("DOWNLOAD_TIMEOUT_SEC", "1800"))),
             upload_timeout_sec=max(60, int(os.getenv("UPLOAD_TIMEOUT_SEC", "1800"))),
             meta_cache_ttl_sec=max(60, int(os.getenv("META_CACHE_TTL_SEC", "900"))),
+            tg_proxy=os.getenv("TG_PROXY", "").strip() or None,
+            tg_auto_proxy=os.getenv("TG_AUTO_PROXY", "true").strip().lower() in {"1", "true", "yes", "on"},
             proxy_url=os.getenv("PROXY_URL", "").strip() or None,
             proxy_list_url=os.getenv("PROXY_LIST_URL", "").strip() or None,
             request_delay_sec=_parse_float(os.getenv("REQUEST_DELAY_SEC")),
@@ -906,7 +911,10 @@ class PornhubService:
 
         if rc_kwargs:
             try:
-                from base_api import RuntimeConfig  # type: ignore
+                try:
+                    from base_api import RuntimeConfig  # type: ignore
+                except ImportError:
+                    from base_api.modules.config import RuntimeConfig  # type: ignore
 
                 sig = inspect.signature(RuntimeConfig)
                 filtered = {k: v for k, v in rc_kwargs.items() if k in sig.parameters}
@@ -1205,6 +1213,55 @@ PROXY_LINE_RE = re.compile(
 )
 
 
+def parse_telethon_proxy(proxy_url: str | None) -> dict[str, Any] | None:
+    """Convert http(s)/socks4/socks5 URL into a Telethon proxy dict (requires python-socks)."""
+    if not proxy_url or not proxy_url.strip():
+        return None
+    parsed = urlparse(proxy_url.strip())
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        scheme = "http"
+    if scheme not in {"http", "socks4", "socks5"} or not parsed.hostname or not parsed.port:
+        return None
+    proxy_type: Any = scheme
+    try:
+        import python_socks  # type: ignore
+
+        mapping = {
+            "http": python_socks.ProxyType.HTTP,
+            "socks4": python_socks.ProxyType.SOCKS4,
+            "socks5": python_socks.ProxyType.SOCKS5,
+        }
+        proxy_type = mapping[scheme]
+    except ImportError:
+        pass
+    cfg: dict[str, Any] = {
+        "proxy_type": proxy_type,
+        "addr": parsed.hostname,
+        "port": int(parsed.port),
+        "rdns": True,
+    }
+    if parsed.username:
+        cfg["username"] = parsed.username
+    if parsed.password:
+        cfg["password"] = parsed.password
+    return cfg
+
+
+async def can_reach_telegram(timeout_sec: float = 3.5) -> bool:
+    """Quick TCP check to see if Telegram DC2 (149.154.167.51:443) is reachable directly."""
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection("149.154.167.51", 443),
+            timeout=timeout_sec,
+        )
+        writer.close()
+        await writer.wait_closed()
+        return True
+    except Exception:
+        return False
+
+
 def mask_proxy_url(proxy_url: str | None) -> str:
     """Hide embedded credentials when displaying a proxy URL in Telegram."""
     if not proxy_url:
@@ -1235,38 +1292,43 @@ class ProxyPoolManager:
         self.working: list[str] = []
         self._idx: int = -1
 
-    async def fetch_and_test(self, list_url: str, max_probe: int = 20, timeout_sec: float = 4.0) -> list[str]:
-        timeout = aiohttp.ClientTimeout(total=15)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+    async def fetch_and_test(self, list_url: str, max_probe: int = 15, timeout_sec: float = 4.0, test_url: str = "https://api.ipify.org?format=json") -> list[str]:
+        timeout = aiohttp.ClientTimeout(total=12)
+        connector = aiohttp.TCPConnector(limit=4, force_close=True)
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             async with session.get(list_url) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"Proxy list endpoint returned HTTP {resp.status}.")
-                raw_text = await resp.text()
+                raw_bytes = await resp.content.read(512 * 1024)
+                raw_text = raw_bytes.decode("utf-8", errors="ignore")
 
-        candidates = parse_proxy_list_text(raw_text)
-        if not candidates:
-            raise RuntimeError("No valid protocol://ip:port proxies found in the response.")
+            candidates = parse_proxy_list_text(raw_text)
+            if not candidates:
+                raise RuntimeError("No valid protocol://ip:port proxies found in the response.")
 
-        # Prefer HTTP/HTTPS proxies for fast aiohttp probing (SOCKS proxies are kept as fallback)
-        http_candidates = [p for p in candidates if p.lower().startswith(("http://", "https://"))][:max_probe]
-        socks_candidates = [p for p in candidates if p.lower().startswith(("socks4://", "socks5://"))][:5]
+            http_candidates = [p for p in candidates if p.lower().startswith(("http://", "https://"))][:max_probe]
+            socks_candidates = [p for p in candidates if p.lower().startswith(("socks4://", "socks5://"))][:5]
 
-        sem = asyncio.Semaphore(10)
-        verified: list[tuple[float, str]] = []
+            sem = asyncio.Semaphore(3)
+            verified: list[tuple[float, str]] = []
+            probe_timeout = aiohttp.ClientTimeout(total=timeout_sec)
 
-        async def _probe(proxy_url: str) -> None:
-            async with sem:
-                t0 = time.monotonic()
-                try:
-                    p_timeout = aiohttp.ClientTimeout(total=timeout_sec)
-                    async with aiohttp.ClientSession(timeout=p_timeout) as s:
-                        async with s.get("https://api.ipify.org?format=json", proxy=proxy_url) as r:
+            async def _probe(proxy_url: str) -> None:
+                async with sem:
+                    t0 = time.monotonic()
+                    try:
+                        async with session.get(
+                            test_url,
+                            proxy=proxy_url,
+                            timeout=probe_timeout,
+                        ) as r:
                             if r.status == 200:
                                 verified.append((time.monotonic() - t0, proxy_url))
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
 
-        await asyncio.gather(*(_probe(p) for p in http_candidates))
+            await asyncio.gather(*(_probe(p) for p in http_candidates), return_exceptions=True)
+
         verified.sort(key=lambda pair: pair[0])
         self.working = [p for _, p in verified] + socks_candidates
         self._idx = 0 if self.working else -1
@@ -1592,17 +1654,21 @@ class PornhubBotApp:
         self.upload_slots: asyncio.Semaphore | None = None
         self.client: TelegramClient | None = None
 
-    def _init_async_resources(self) -> None:
+    def _init_async_resources(self, tg_proxy_url: str | None = None) -> None:
         """Initialize loop-bound asyncio primitives & Telethon client inside the running event loop."""
         if self.dl_sem is None:
             self.dl_sem = asyncio.Semaphore(self.cfg.max_concurrent_downloads)
         if self.upload_slots is None:
             self.upload_slots = asyncio.Semaphore(self.cfg.global_upload_slots)
         if self.client is None:
+            proxy_dict = parse_telethon_proxy(tg_proxy_url or self.cfg.tg_proxy)
+            if proxy_dict:
+                logger.info("Connecting Telethon via proxy: %s", mask_proxy_url(tg_proxy_url or self.cfg.tg_proxy))
             self.client = TelegramClient(
                 session=str(self.cfg.bot_data_file.parent / "pornhub_bot_session"),
                 api_id=self.cfg.api_id,
                 api_hash=self.cfg.api_hash,
+                proxy=proxy_dict,
             )
 
     # --- Access, Cooldown, & Force-Sub Guards ---
@@ -3181,10 +3247,47 @@ class PornhubBotApp:
                 txt, btns = self._settings_text_and_buttons(rec)
                 await self._safe_edit(await event.get_message(), txt, buttons=btns)
 
+    async def _resolve_startup_tg_proxy(self) -> str | None:
+        if self.cfg.tg_proxy:
+            return self.cfg.tg_proxy
+        if not self.cfg.tg_auto_proxy:
+            return None
+        if await can_reach_telegram(timeout_sec=3.5):
+            return None
+
+        logger.warning("Direct connection to Telegram timed out; resolving proxy fallback...")
+        if self.cfg.proxy_url:
+            return self.cfg.proxy_url
+
+        list_url = self.storage.data["settings"].get("proxy_list_url", "").strip() or (self.cfg.proxy_list_url or "")
+        if not list_url:
+            return None
+
+        try:
+            logger.info("Fetching & testing proxies against api.telegram.org from PROXY_LIST_URL...")
+            working = await self.proxy_pool.fetch_and_test(
+                list_url,
+                max_probe=25,
+                timeout_sec=4.5,
+                test_url="https://api.telegram.org",
+            )
+            if working:
+                best = working[0]
+                self.ph.set_proxy(best)
+                self.storage.data["settings"]["proxy_url"] = best
+                self.storage.save()
+                logger.info("Auto-selected working proxy: %s (%d available)", mask_proxy_url(best), len(working))
+                return best
+            logger.warning("No proxies in PROXY_LIST_URL reached api.telegram.org.")
+        except Exception as exc:
+            logger.warning("Auto-proxy lookup failed: %s", exc)
+        return None
+
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=self.cfg.io_thread_workers))
-        self._init_async_resources()
+        tg_proxy_url = await self._resolve_startup_tg_proxy()
+        self._init_async_resources(tg_proxy_url=tg_proxy_url)
         self.register_handlers()
         health_srv = await start_health_server(self.cfg.health_port)
         await self.client.start(bot_token=self.cfg.bot_token)
