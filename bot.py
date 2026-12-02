@@ -1424,7 +1424,9 @@ class ProtonVPNManager:
         self._meta_file = self.vpn_dir / "vpn_meta.json"
         self._auth_file = self.vpn_dir / "proton_auth.txt"
         self._ovpn_proc: asyncio.subprocess.Process | None = None
+        self._wireproxy_proc: asyncio.subprocess.Process | None = None
         self._wg_active_conf: Path | None = None
+        self._local_proxy_url: str | None = None
         self._connected: bool = False
         self._last_error: str = ""
         self._meta: dict[str, Any] = self._load_meta()
@@ -1463,8 +1465,14 @@ class ProtonVPNManager:
         if self.kind == "openvpn":
             return self._ovpn_proc is not None and self._ovpn_proc.returncode is None
         if self.kind == "wireguard":
+            if self._wireproxy_proc is not None:
+                return self._wireproxy_proc.returncode is None
             return self._connected and self._wg_active_conf is not None
         return False
+
+    @property
+    def local_proxy_url(self) -> str | None:
+        return self._local_proxy_url if self.is_connected else None
 
     def save_config(self, filename: str, raw_bytes: bytes) -> tuple[str, Path]:
         lower = filename.lower()
@@ -1517,9 +1525,49 @@ class ProtonVPNManager:
             return True, f"Proton VPN ({self.kind}) is already connected."
 
         if not Path("/dev/net/tun").exists():
+            # Userspace WireGuard fallback via wireproxy (no /dev/net/tun or root required!)
+            if self.kind == "wireguard":
+                wp_bin = shutil.which("wireproxy") or (
+                    str(self.vpn_dir / "wireproxy") if (self.vpn_dir / "wireproxy").exists() else None
+                )
+                if wp_bin:
+                    wp_conf = self.vpn_dir / "wireproxy.conf"
+                    wp_conf.write_text(
+                        f"WGConfig = {cfg}\n\n"
+                        "[Socks5]\nBindAddress = 127.0.0.1:25344\n\n"
+                        "[http]\nBindAddress = 127.0.0.1:25345\n",
+                        encoding="utf-8",
+                    )
+                    self._wireproxy_proc = await asyncio.create_subprocess_exec(
+                        wp_bin, "-c", str(wp_conf),
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                    )
+                    await asyncio.sleep(2.5)
+                    if self._wireproxy_proc.returncode is not None:
+                        out = b""
+                        if self._wireproxy_proc.stdout:
+                            out = await self._wireproxy_proc.stdout.read(2048)
+                        err = out.decode("utf-8", errors="ignore").strip()[-280:] or f"exit {self._wireproxy_proc.returncode}"
+                        self._wireproxy_proc = None
+                        self._last_error = err
+                        return False, f"wireproxy failed: {err}"
+                    self._local_proxy_url = "http://127.0.0.1:25345"
+                    self._connected = True
+                    self._last_error = ""
+                    return True, f"Proton WireGuard connected in userspace via wireproxy ({self.filename})."
+
+                msg = (
+                    "/dev/net/tun is missing on this container VPS. "
+                    "Install 'wireproxy' (userspace WireGuard proxy) to use your .conf without /dev/net/tun, "
+                    "or use /admin -> Proxy -> Fetch & Test (PH)."
+                )
+                self._last_error = msg
+                return False, msg
+
             msg = (
-                "/dev/net/tun is unavailable in this environment (common on Kaggle/Colab). "
-                "Use a Linux VPS or Docker with --cap-add=NET_ADMIN --device=/dev/net/tun, or configure PROXY_URL."
+                "/dev/net/tun is unavailable for OpenVPN in this container VPS. "
+                "Upload a WireGuard .conf with wireproxy installed, or use /admin -> Proxy."
             )
             self._last_error = msg
             return False, msg
@@ -1585,6 +1633,20 @@ class ProtonVPNManager:
         return False, "Unsupported VPN configuration type."
 
     async def disconnect(self) -> tuple[bool, str]:
+        if self._wireproxy_proc is not None:
+            try:
+                if self._wireproxy_proc.returncode is None:
+                    self._wireproxy_proc.terminate()
+                    try:
+                        await asyncio.wait_for(self._wireproxy_proc.wait(), timeout=5)
+                    except asyncio.TimeoutError:
+                        self._wireproxy_proc.kill()
+            finally:
+                self._wireproxy_proc = None
+                self._local_proxy_url = None
+                self._connected = False
+            return True, "Proton WireGuard (wireproxy) disconnected."
+
         if self._ovpn_proc is not None:
             try:
                 if self._ovpn_proc.returncode is None:
@@ -1617,8 +1679,9 @@ class ProtonVPNManager:
     async def check_public_ip(self) -> str:
         try:
             timeout = aiohttp.ClientTimeout(total=10)
+            proxy = self.local_proxy_url
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get("https://api.ipify.org?format=json") as resp:
+                async with session.get("https://api.ipify.org?format=json", proxy=proxy) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         return str(data.get("ip", "Unknown"))
@@ -1943,7 +2006,8 @@ class PornhubBotApp:
         status_label = "🟢 Connected" if self.vpn.is_connected else "🔴 Disconnected"
         cfg_label = f"<code>{escape(self.vpn.filename)}</code> ({self.vpn.kind})" if self.vpn.config_path else "<i>None uploaded</i>"
         auth_label = "✅ Saved" if self.vpn.has_auth else ("N/A (WireGuard)" if self.vpn.kind == "wireguard" else "❌ Not set")
-        tun_ok = "✅ Available" if Path("/dev/net/tun").exists() else "❌ Missing (use VPS/Docker or PROXY_URL)"
+        wp_avail = bool(shutil.which("wireproxy") or (self.vpn.vpn_dir / "wireproxy").exists())
+        tun_ok = "✅ Available" if Path("/dev/net/tun").exists() else ("⚡ Userspace (wireproxy)" if wp_avail else "❌ Missing (install wireproxy or use Proxy)")
         ip_line = f"\n🌍 <b>Public IP:</b> <code>{escape(public_ip)}</code>" if public_ip else ""
         err_line = f"\n⚠️ <b>Last Error:</b> {escape(self.vpn._last_error[:140])}" if self.vpn._last_error else ""
         text = (
@@ -2886,6 +2950,8 @@ class PornhubBotApp:
                 return
             status = await event.reply("🔌 <i>Connecting Proton VPN…</i>", parse_mode="html")
             ok, msg_txt = await self.vpn.connect()
+            if ok and self.vpn.local_proxy_url:
+                self.ph.set_proxy(self.vpn.local_proxy_url)
             ip = await self.vpn.check_public_ip() if ok else None
             txt, btns = self._vpn_view(public_ip=ip)
             prefix = f"{'✅' if ok else '⚠️'} {escape(msg_txt)}\n\n"
@@ -3233,12 +3299,17 @@ class PornhubBotApp:
                     await event.answer("Connecting Proton VPN…")
                     await self._safe_edit(msg, "🔌 <i>Connecting Proton VPN…</i>")
                     ok, info = await self.vpn.connect()
+                    if ok and self.vpn.local_proxy_url:
+                        self.ph.set_proxy(self.vpn.local_proxy_url)
                     ip = await self.vpn.check_public_ip() if ok else None
                     txt, btns = self._vpn_view(public_ip=ip)
                     await self._safe_edit(msg, f"{'✅' if ok else '⚠️'} {escape(info)}\n\n" + txt, buttons=btns)
                 elif action == "disconnect":
                     await event.answer("Disconnecting…")
+                    was_local = bool(self.vpn.local_proxy_url)
                     _, info = await self.vpn.disconnect()
+                    if was_local:
+                        self.ph.set_proxy(self.storage.data["settings"].get("proxy_url") or None)
                     txt, btns = self._vpn_view()
                     await self._safe_edit(msg, f"🔴 {escape(info)}\n\n" + txt, buttons=btns)
                 elif action == "ip":
